@@ -4397,6 +4397,12 @@ function Dashboard({ activePage, setActivePage }) {
     const allowed = MONTH_NAMES.slice(0, maxMonthIdx + 1);
 
     const monthsWithData = allowed.filter((m) => ym[m] && (ym[m].totalHonorarios > 0 || (ym[m].orders && Object.values(ym[m].orders).some(v => v > 0))));
+    if (Number(year) === curYear) {
+      const currentMonth = MONTH_NAMES[curMonthIdx];
+      if (currentMonth && !monthsWithData.includes(currentMonth)) {
+        monthsWithData.push(currentMonth);
+      }
+    }
     if (monthsWithData.length > 0 && monthsWithData.length <= allowed.length) {
       return ['Todos los Meses', ...monthsWithData];
     }

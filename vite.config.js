@@ -22,8 +22,11 @@ function sqlSyncAndAttendanceApi() {
 
       server.middlewares.use((req, res, next) => {
         if (req.url && req.url.startsWith('/api/sync/')) {
-          const target = req.url.split('/api/sync/')[1]?.split('?')[0];
-          const child = spawn('python', ['scripts/sync_target.py', target || 'all'], { cwd: process.cwd(), shell: true });
+          const url = new URL(req.url, 'http://localhost');
+          const target = url.pathname.split('/api/sync/')[1]?.split('/')[0] || 'all';
+          const year = url.searchParams.get('year') || '2026';
+          const month = url.searchParams.get('month') || 'Todos los Meses';
+          const child = spawn('python', ['scripts/sync_target.py', target, year, month], { cwd: process.cwd() });
           let output = '';
           let error = '';
           child.stdout.on('data', chunk => { output += chunk; });
