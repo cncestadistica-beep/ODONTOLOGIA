@@ -1,6 +1,6 @@
 # Script para registrar la tarea programada en Windows con inicio automatico si la maquina estaba apagada
 $taskName = "CNC_Odontologia_Sync_1AM"
-$workDir = "g:\BACKUP\juan manuel\odontologia"
+$workDir = (Resolve-Path "$PSScriptRoot\..").Path
 $scriptPath = "$workDir\scripts\run_daily_sync.bat"
 
 $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$scriptPath`"" -WorkingDirectory $workDir

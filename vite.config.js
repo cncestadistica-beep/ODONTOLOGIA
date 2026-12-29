@@ -49,4 +49,9 @@ function sqlSyncAndAttendanceApi() {
   };
 }
 
-export default defineConfig({ plugins: [sqlSyncAndAttendanceApi()] });
+export default defineConfig({
+  plugins: [sqlSyncAndAttendanceApi()],
+  build: {
+    emptyOutDir: false
+  }
+});

@@ -2,11 +2,16 @@ import os
 import sys
 import json
 import glob
+import calendar
+import argparse
 from collections import defaultdict
 import psycopg2
 from dotenv import load_dotenv
 
 load_dotenv()
+
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8')
 
 def clean_text(s):
     if not s:
@@ -34,7 +39,7 @@ def clean_text(s):
     s = s.replace('\ufffd', '')
     return s
 
-def sync_appointments():
+def sync_appointments(target_year=2026, target_month='Todos los Meses', process_all=False):
     DB_HOST = os.getenv('DB_HOST', '172.21.21.37')
     DB_PORT = os.getenv('DB_PORT', '5432')
     DB_NAME = os.getenv('DB_NAME', 'icosalud_quinta')
@@ -49,15 +54,38 @@ def sync_appointments():
     MESES = ['', 'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre']
 
     os.makedirs('public/data/citas', exist_ok=True)
+    dist_citas_dir = 'dist/data/citas'
+    if os.path.exists('dist/data') and not os.path.exists(dist_citas_dir):
+        os.makedirs(dist_citas_dir, exist_ok=True)
 
-    if '--all' in sys.argv:
+    m_clean = (str(target_month) or '').strip().capitalize()
+    target_month_num = None
+    target_month_name = 'Todos los Meses'
+
+    if m_clean in MESES and m_clean:
+        target_month_num = MESES.index(m_clean)
+        target_month_name = m_clean
+    elif m_clean.isdigit() and 1 <= int(m_clean) <= 12:
+        target_month_num = int(m_clean)
+        target_month_name = MESES[target_month_num]
+
+    if process_all:
         years_to_process = [2026, 2025, 2024]
     else:
-        # Default to current year for fast 10-second updates; use --all for full historical sync
-        years_to_process = [2026]
+        years_to_process = [target_year]
 
     for yr in years_to_process:
-        print(f'Procesando {yr}: extrayendo órdenes completas de fórmulas aprobadas...')
+        if target_month_num is not None:
+            last_day = calendar.monthrange(yr, target_month_num)[1]
+            start_date = f"{yr}-{target_month_num:02d}-01 00:00:00"
+            end_date = f"{yr}-{target_month_num:02d}-{last_day:02d} 23:59:59"
+            filter_label = f"{target_month_name} {yr}"
+        else:
+            start_date = f"{yr}-01-01 00:00:00"
+            end_date = f"{yr}-12-31 23:59:59"
+            filter_label = f"todo {yr}"
+
+        print(f'Procesando detalle ({filter_label}): extrayendo órdenes completas...')
         cur.execute(f'''
         SELECT 
             fd.registro,
@@ -86,7 +114,7 @@ def sync_appointments():
         LEFT JOIN especialidad esp ON COALESCE(t.especialidad, us.especialidad) = esp.especialidad
         LEFT JOIN servicio s ON fd.servicio = s.servicio AND fd.concepto = s.concepto
         WHERE fe.ind_aprobada = 'S'
-          AND fe.fecha_formula >= '{yr}-01-01 00:00:00' AND fe.fecha_formula <= LEAST('{yr}-12-31 23:59:59'::timestamp, CURRENT_TIMESTAMP)
+          AND fe.fecha_formula >= '{start_date}' AND fe.fecha_formula <= LEAST('{end_date}'::timestamp, CURRENT_TIMESTAMP)
           AND u.unidad_servicio IN ('11','16','21')
           AND c.concepto IN ('MEDI', 'LABO', 'HONO', 'PRQX', 'ECOG', 'IMAG', 'TOMO', 'RMAG', 'CARD', 'OTDX')
         ORDER BY fd.registro;
@@ -135,9 +163,9 @@ def sync_appointments():
             all_formula_orders.append(order_item)
             orders_by_reg[reg_str].append(order_item)
 
-        print(f'{yr}: {len(all_formula_orders)} órdenes procesadas de {len(orders_by_reg)} registros.')
+        print(f'{filter_label}: {len(all_formula_orders)} órdenes procesadas de {len(orders_by_reg)} registros.')
 
-        print(f'Procesando {yr}: extrayendo citas de especialistas...')
+        print(f'Procesando detalle ({filter_label}): extrayendo citas de especialistas...')
         cur.execute(f'''
         SELECT 
             EXTRACT(month FROM c.fecha_hora)::int as mes,
@@ -165,7 +193,7 @@ def sync_appointments():
         LEFT JOIN especialidad e ON e.especialidad = COALESCE(c.especialidad, t.especialidad)
         LEFT JOIN servicio s ON s.servicio = c.servicio AND s.concepto = c.concepto
         WHERE c.concepto = 'HONO' AND c.estado = 'A' AND t.tercero NOT IN ('55555')
-          AND c.fecha_hora >= '{yr}-01-01 00:00:00' AND c.fecha_hora <= LEAST('{yr}-12-31 23:59:59'::timestamp, CURRENT_TIMESTAMP)
+          AND c.fecha_hora >= '{start_date}' AND c.fecha_hora <= LEAST('{end_date}'::timestamp, CURRENT_TIMESTAMP)
         ORDER BY c.fecha_hora ASC;
         ''')
         cita_rows = cur.fetchall()
@@ -195,7 +223,6 @@ def sync_appointments():
                         })
                         attached_order_ids.add(o['ord_id'])
 
-            # Try decrementing registro by 1 if nothing attached
             if not ord_list and reg_str.isdigit():
                 reg_minus_1 = str(int(reg_str) - 1)
                 if reg_minus_1 in orders_by_reg:
@@ -236,8 +263,6 @@ def sync_appointments():
             })
             saved_count += 1
 
-        # Integrate all unattached orders so NOT A SINGLE ORDER IS DROPPED
-        unattached_count = 0
         for o in all_formula_orders:
             if o['ord_id'] not in attached_order_ids:
                 mes_nom = MESES[o['mes']]
@@ -251,10 +276,10 @@ def sync_appointments():
                     'diag': 'Prescripción Ambulatoria',
                     'dx': '',
                     'esp': doc,
-                    'espNom': o['esp'] or 'MEDICINA GENERAL',
+                    'espNom': clean_text(o['esp']),
                     'cups': o['cod'],
                     's': o['d'],
-                    't': 'Prescripción',
+                    't': 'Orden Médica',
                     'r': 'S',
                     'ord': [{
                         'g': o['g'],
@@ -267,26 +292,36 @@ def sync_appointments():
                     }]
                 })
                 attached_order_ids.add(o['ord_id'])
-                unattached_count += 1
 
-        print(f'{yr}: {saved_count} citas vinculadas + {unattached_count} órdenes directas integradas.')
-        print(f'{yr}: Total órdenes finales en JSON = {len(attached_order_ids)} de {len(all_formula_orders)} (100% integradas).')
+        final_by_month_doc = {}
+        for mes_nom, doc_map in by_month_doc.items():
+            final_by_month_doc[mes_nom] = {}
+            for doc, citas in doc_map.items():
+                citas_sorted = sorted(citas, key=lambda x: x['f'], reverse=True)
+                final_by_month_doc[mes_nom][doc] = citas_sorted
 
-        # Convert defaultdict to standard dict for JSON serialization
-        final_by_month_doc = {m: dict(docs) for m, docs in by_month_doc.items()}
-
-        for mes_nom, doc_dict in final_by_month_doc.items():
-            with open(f'public/data/citas/{yr}_{mes_nom}.json', 'w', encoding='utf-8') as mf:
+        # Guardar únicamente los meses procesados
+        months_to_save = [target_month_name] if target_month_num is not None else list(final_by_month_doc.keys())
+        for mes_nom in months_to_save:
+            doc_dict = final_by_month_doc.get(mes_nom, {})
+            out_file = f'public/data/citas/{yr}_{mes_nom}.json'
+            with open(out_file, 'w', encoding='utf-8') as mf:
                 json.dump(doc_dict, mf, ensure_ascii=False)
+            if os.path.exists(dist_citas_dir):
+                with open(f'{dist_citas_dir}/{yr}_{mes_nom}.json', 'w', encoding='utf-8') as mf:
+                    json.dump(doc_dict, mf, ensure_ascii=False)
+            print(f'      [OK] {out_file} guardado.')
 
-        # Synchronize exact orders directly into centralEspecialistasData.json for 100% mathematical zero-discrepancy
-        if yr == 2026 and os.path.exists('src/data/centralEspecialistasData.json'):
+        # Sincronizar órdenes directamente en centralEspecialistasData.json
+        if os.path.exists('src/data/centralEspecialistasData.json'):
             try:
                 with open('src/data/centralEspecialistasData.json', 'r', encoding='utf-8') as fp:
                     ce_json = json.load(fp)
 
-                if 'dataByYearMonth' in ce_json and '2026' in ce_json['dataByYearMonth']:
-                    for mes_nom, doc_dict in final_by_month_doc.items():
+                yr_str = str(yr)
+                if 'dataByYearMonth' in ce_json and yr_str in ce_json['dataByYearMonth']:
+                    for mes_nom in months_to_save:
+                        doc_dict = final_by_month_doc.get(mes_nom, {})
                         m_orders = {
                             'medicamentos': 0, 'laboratorios': 0, 'honorarios': 0,
                             'procedimientos': 0, 'ecografias': 0, 'imagenes': 0
@@ -302,77 +337,31 @@ def sync_appointments():
                                     elif g == 'Ecografías': m_orders['ecografias'] += 1
                                     elif g == 'Imágenes Diagnósticas': m_orders['imagenes'] += 1
 
-                        if mes_nom in ce_json['dataByYearMonth']['2026']:
-                            ce_json['dataByYearMonth']['2026'][mes_nom]['orders'] = m_orders
-                            ce_json['dataByYearMonth']['2026'][mes_nom]['totalLaboratorios'] = m_orders['laboratorios']
-                            ce_json['dataByYearMonth']['2026'][mes_nom]['totalMedicamentos'] = m_orders['medicamentos']
+                        if mes_nom in ce_json['dataByYearMonth'][yr_str]:
+                            ce_json['dataByYearMonth'][yr_str][mes_nom]['orders'] = m_orders
+                            ce_json['dataByYearMonth'][yr_str][mes_nom]['totalLaboratorios'] = m_orders['laboratorios']
+                            ce_json['dataByYearMonth'][yr_str][mes_nom]['totalMedicamentos'] = m_orders['medicamentos']
 
                 with open('src/data/centralEspecialistasData.json', 'w', encoding='utf-8') as fp:
                     json.dump(ce_json, fp, ensure_ascii=False, indent=2)
-                print(f"      [OK] centralEspecialistasData.json sincronizado al 100% con las ordenes de {yr}.")
+                print(f"      [OK] centralEspecialistasData.json órdenes sincronizadas para {filter_label}.")
             except Exception as ex:
                 print(f"      [AVISO] No se pudo sincronizar centralEspecialistasData.json: {ex}")
 
-        print(f'Completado {yr} exitosamente.')
-
-    # Diagnostics index
-    print("Generando índice de diagnósticos (CIE 10)...")
-    try:
-        diag_map = defaultdict(list)
-        diag_totals = defaultdict(int)
-        doc_spec_map = {}
-        if os.path.exists('src/data/centralEspecialistasData.json'):
-            with open('src/data/centralEspecialistasData.json', 'r', encoding='utf-8') as f:
-                main_data = json.load(f)
-                for r in main_data.get('tableData', []):
-                    doc_spec_map[r['especialista']] = r['especialidad']
-
-        for fpath in glob.glob('public/data/citas/*.json'):
-            base = os.path.basename(fpath).replace('.json', '')
-            parts = base.split('_')
-            if len(parts) != 2:
-                continue
-            year, mes = int(parts[0]), parts[1]
-            with open(fpath, 'r', encoding='utf-8') as fp:
-                data = json.load(fp)
-                for doc, citas in data.items():
-                    diag_counts_local = defaultdict(lambda: [0, 0, 0, 0])
-                    for c in citas:
-                        diag = (c.get('diag') or '').strip()
-                        if not diag or diag in ('Consulta Médica Especializada', 'Prescripción Ambulatoria'):
-                            continue
-                        diag_totals[diag] += 1
-                        is_real = 1 if c.get('r') == 'S' else 0
-                        is_pvez = 1 if c.get('t') == '1ra Vez' else 0
-                        is_ctrl = 1 if c.get('t') == 'Control' else 0
-                        
-                        entry = diag_counts_local[diag]
-                        entry[0] += 1
-                        entry[1] += is_real
-                        entry[2] += is_pvez
-                        entry[3] += is_ctrl
-                    
-                    for diag, (tot, real, pvez, ctrl) in diag_counts_local.items():
-                        esp = doc_spec_map.get(doc, 'MEDICINA GENERAL')
-                        diag_map[diag].append([year, mes, doc, esp, tot, real, pvez, ctrl])
-
-        sorted_diags = sorted(diag_totals.items(), key=lambda x: -x[1])
-        diag_list = [{'name': d, 'count': c} for d, c in sorted_diags]
-
-        out_diag = {
-            'diagnosticsList': diag_list,
-            'diagMap': diag_map
-        }
-        with open('public/data/diagnostics.json', 'w', encoding='utf-8') as fp:
-            json.dump(out_diag, fp, separators=(',', ':'))
-        with open('src/data/diagnosticsList.json', 'w', encoding='utf-8') as fp2:
-            json.dump(diag_list, fp2, separators=(',', ':'))
-        print(f"Índice de diagnósticos creado: {len(diag_list)} diagnósticos únicos.")
-    except Exception as e:
-        print(f"Error generando diagnostics.json: {e}")
+        print(f'Completado {filter_label} exitosamente.')
 
     cur.close()
     conn.close()
 
 if __name__ == '__main__':
-    sync_appointments()
+    parser = argparse.ArgumentParser(description="Sincronizar detalle de citas y órdenes")
+    parser.add_argument('--year', default='2026', help="Año a procesar")
+    parser.add_argument('--month', default='Todos los Meses', help="Mes a procesar")
+    parser.add_argument('--all', action='store_true', help="Procesar todos los años")
+    args, _ = parser.parse_known_args()
+
+    sync_appointments(
+        target_year=int(args.year) if str(args.year).isdigit() else 2026,
+        target_month=args.month,
+        process_all=args.all
+    )

@@ -1,12 +1,15 @@
 """
 Script de sincronización de datos de PostgreSQL a JSON para Central de Especialistas.
 Integra la consulta exacta de Ordenamientos (Ordenamientos_V3_Juan.sql) y Citas de Especialistas.
-Elimina duplicados mediante consultas limpias y genera src/data/centralEspecialistasData.json.
+Soporta filtrado por mes y año para actualizaciones ultrarrápidas bajo demanda.
 """
 
 import os
+import sys
 import json
 import time
+import calendar
+import argparse
 import psycopg2
 from datetime import datetime
 from dotenv import load_dotenv
@@ -21,8 +24,32 @@ DB_PASSWORD = os.getenv('DB_PASSWORD')
 
 MESES = ['', 'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre']
 
-def sync_data():
+def sync_data(target_year=2026, target_month='Todos los Meses'):
     t0 = time.time()
+    
+    # Parse month
+    m_clean = (str(target_month) or '').strip().capitalize()
+    target_month_num = None
+    target_month_name = 'Todos los Meses'
+
+    if m_clean in MESES and m_clean:
+        target_month_num = MESES.index(m_clean)
+        target_month_name = m_clean
+    elif m_clean.isdigit() and 1 <= int(m_clean) <= 12:
+        target_month_num = int(m_clean)
+        target_month_name = MESES[target_month_num]
+
+    if target_month_num is not None:
+        last_day = calendar.monthrange(target_year, target_month_num)[1]
+        start_date = f"{target_year}-{target_month_num:02d}-01 00:00:00"
+        end_date = f"{target_year}-{target_month_num:02d}-{last_day:02d} 23:59:59"
+        filter_label = f"{target_month_name} {target_year}"
+    else:
+        start_date = f"{target_year}-01-01 00:00:00"
+        end_date = f"{target_year}-12-31 23:59:59"
+        filter_label = f"todo el año {target_year}"
+
+    print(f"Sincronizando Central de Especialistas: {filter_label.upper()} ({start_date} a {end_date})")
     print(f"Conectando a {DB_HOST}:{DB_PORT}/{DB_NAME}...")
     conn = psycopg2.connect(
         host=DB_HOST, port=DB_PORT, dbname=DB_NAME, user=DB_USER, password=DB_PASSWORD
@@ -31,33 +58,33 @@ def sync_data():
 
     # 1. Specialists list
     print("1/7. Obteniendo lista de especialistas...")
-    cur.execute('''
+    cur.execute(f'''
     SELECT DISTINCT t.tercero, TRIM(t.nombre) as nombre, COALESCE(TRIM(e.descripcion), 'MEDICINA GENERAL') as esp
     FROM cita c
     JOIN tercero t ON t.tercero = c.tercero
     LEFT JOIN especialidad e ON e.especialidad = COALESCE(c.especialidad, t.especialidad)
     WHERE c.concepto = 'HONO' AND c.estado = 'A' AND t.tercero NOT IN ('55555')
-      AND c.fecha_hora >= '2024-01-01'
+      AND c.fecha_hora >= '{target_year}-01-01'
     ORDER BY nombre;
     ''')
     specialists = [{'id': str(r[0]), 'name': r[1], 'specialty': r[2]} for r in cur.fetchall() if r[1]]
 
     # 2. Specialties list
     print("2/7. Obteniendo lista de especialidades...")
-    cur.execute('''
+    cur.execute(f'''
     SELECT DISTINCT COALESCE(TRIM(e.descripcion), 'MEDICINA GENERAL') as esp
     FROM cita c
     JOIN tercero t ON t.tercero = c.tercero
     LEFT JOIN especialidad e ON e.especialidad = COALESCE(c.especialidad, t.especialidad)
     WHERE c.concepto = 'HONO' AND c.estado = 'A' AND t.tercero NOT IN ('55555')
-      AND c.fecha_hora >= '2024-01-01'
+      AND c.fecha_hora >= '{target_year}-01-01'
     ORDER BY esp;
     ''')
     specialties = [r[0] for r in cur.fetchall() if r[0]]
 
-    # 3. Monthly metrics for 2024, 2025, 2026 (Clean Citas)
-    print("3/7. Extrayendo métricas mensuales de citas...")
-    cur.execute('''
+    # 3. Monthly metrics for citas
+    print(f"3/7. Extrayendo métricas de citas ({filter_label})...")
+    cur.execute(f'''
     WITH clean_citas AS (
         SELECT 
             c.fecha_hora,
@@ -81,8 +108,8 @@ def sync_data():
         WHERE c.concepto = 'HONO'
           AND c.estado = 'A'
           AND t.tercero NOT IN ('55555')
-          AND c.fecha_hora >= '2024-01-01 00:00:00'
-          AND c.fecha_hora <= CURRENT_TIMESTAMP
+          AND c.fecha_hora >= '{start_date}'
+          AND c.fecha_hora <= LEAST('{end_date}'::timestamp, CURRENT_TIMESTAMP)
     )
     SELECT 
         anio, 
@@ -105,8 +132,8 @@ def sync_data():
         }
 
     # 4. Extract Orders according to Ordenamientos_V3_Juan.sql
-    print("4/7. Extrayendo ordenamientos médicos (Ordenamientos V3)...")
-    cur.execute('''
+    print(f"4/7. Extrayendo ordenamientos médicos ({filter_label})...")
+    cur.execute(f'''
     WITH clean_orders AS (
         SELECT 
             EXTRACT(year FROM fe.fecha_formula)::int as anio,
@@ -123,7 +150,7 @@ def sync_data():
         LEFT JOIN tercero t ON t.tercero = COALESCE(fe.medico, us.tercero_citas, us.medico, us.documento, fe.usuario)
         LEFT JOIN especialidad esp ON COALESCE(t.especialidad, us.especialidad) = esp.especialidad
         WHERE fe.ind_aprobada = 'S'
-          AND fe.fecha_formula >= '2024-01-01 00:00:00' AND fe.fecha_formula <= CURRENT_TIMESTAMP
+          AND fe.fecha_formula >= '{start_date}' AND fe.fecha_formula <= LEAST('{end_date}'::timestamp, CURRENT_TIMESTAMP)
           AND u.unidad_servicio IN ('11','16','21')
     )
     SELECT 
@@ -153,7 +180,7 @@ def sync_data():
         }
 
     # 4b. Orders by Specialty
-    cur.execute('''
+    cur.execute(f'''
     WITH clean_orders AS (
         SELECT 
             EXTRACT(year FROM fe.fecha_formula)::int as anio,
@@ -169,7 +196,7 @@ def sync_data():
         LEFT JOIN tercero t ON t.tercero = COALESCE(fe.medico, us.tercero_citas, us.medico, us.documento, fe.usuario)
         LEFT JOIN especialidad esp ON COALESCE(t.especialidad, us.especialidad) = esp.especialidad
         WHERE fe.ind_aprobada = 'S'
-          AND fe.fecha_formula >= '2024-01-01 00:00:00' AND fe.fecha_formula <= CURRENT_TIMESTAMP
+          AND fe.fecha_formula >= '{start_date}' AND fe.fecha_formula <= LEAST('{end_date}'::timestamp, CURRENT_TIMESTAMP)
           AND u.unidad_servicio IN ('11','16','21')
     )
     SELECT 
@@ -201,7 +228,7 @@ def sync_data():
         }
 
     # 4c. Orders by Specialist (Doctor)
-    cur.execute('''
+    cur.execute(f'''
     WITH clean_orders AS (
         SELECT 
             EXTRACT(year FROM fe.fecha_formula)::int as anio,
@@ -218,7 +245,7 @@ def sync_data():
         LEFT JOIN tercero t ON t.tercero = COALESCE(fe.medico, us.tercero_citas, us.medico, us.documento, fe.usuario)
         LEFT JOIN especialidad esp ON COALESCE(t.especialidad, us.especialidad) = esp.especialidad
         WHERE fe.ind_aprobada = 'S'
-          AND fe.fecha_formula >= '2024-01-01 00:00:00' AND fe.fecha_formula <= CURRENT_TIMESTAMP
+          AND fe.fecha_formula >= '{start_date}' AND fe.fecha_formula <= LEAST('{end_date}'::timestamp, CURRENT_TIMESTAMP)
           AND u.unidad_servicio IN ('11','16','21')
     )
     SELECT 
@@ -254,39 +281,9 @@ def sync_data():
         }
         doctors_with_orders.add((med, esp))
 
-    # 5. Daily trend data
-    print("5/7. Extrayendo tendencia diaria...")
-    cur.execute('''
-    SELECT 
-        EXTRACT(year FROM c.fecha_hora)::int as anio,
-        DATE(c.fecha_hora)::text as dia,
-        COUNT(*) as total_hono,
-        COUNT(CASE WHEN c.ind_cumplida = 'S' THEN 1 END) as realizadas,
-        COUNT(CASE WHEN s.descripcion ILIKE '%PRIMERA VEZ%' OR c.servicio LIKE '8902%' OR c.ind_primera_vez = 'S' THEN 1 END) as primera_vez,
-        COUNT(CASE WHEN s.descripcion ILIKE '%CONTROL%' OR c.servicio LIKE '8903%' THEN 1 END) as control
-    FROM cita c
-    JOIN tercero t ON t.tercero = c.tercero
-    LEFT JOIN servicio s ON s.servicio = c.servicio AND s.concepto = c.concepto
-    WHERE c.concepto = 'HONO' AND c.estado = 'A' AND t.tercero NOT IN ('55555')
-      AND c.fecha_hora >= '2024-01-01 00:00:00' AND c.fecha_hora <= CURRENT_TIMESTAMP
-    GROUP BY anio, dia
-    ORDER BY dia;
-    ''')
-    daily_by_year = {}
-    for anio, dia, total_hono, realizadas, primera_vez, control in cur.fetchall():
-        if anio not in daily_by_year:
-            daily_by_year[anio] = []
-        daily_by_year[anio].append({
-            'date': dia,
-            'honorarios': total_hono,
-            'realizadas': realizadas,
-            'primeraVez': primera_vez,
-            'control': control
-        })
-
-    # 6. Breakdown by (anio, mes, especialidad) for Citas
-    print("6/7. Agrupando citas por especialidad y especialista...")
-    cur.execute('''
+    # 5. Breakdown by (anio, mes, especialidad) for Citas
+    print("5/7. Agrupando citas por especialidad y especialista...")
+    cur.execute(f'''
     SELECT 
         EXTRACT(year FROM c.fecha_hora)::int as anio,
         EXTRACT(month FROM c.fecha_hora)::int as mes,
@@ -300,7 +297,7 @@ def sync_data():
     LEFT JOIN especialidad e ON e.especialidad = COALESCE(c.especialidad, t.especialidad)
     LEFT JOIN servicio s ON s.servicio = c.servicio AND s.concepto = c.concepto
     WHERE c.concepto = 'HONO' AND c.estado = 'A' AND t.tercero NOT IN ('55555')
-      AND c.fecha_hora >= '2024-01-01 00:00:00' AND c.fecha_hora <= CURRENT_TIMESTAMP
+      AND c.fecha_hora >= '{start_date}' AND c.fecha_hora <= LEAST('{end_date}'::timestamp, CURRENT_TIMESTAMP)
     GROUP BY anio, mes, esp;
     ''')
     by_specialty = {}
@@ -313,8 +310,9 @@ def sync_data():
             'consultasControl': ctrl
         }
 
-    # 7. Breakdown by (anio, mes, medico) for Citas & TableData
-    cur.execute('''
+    # 6. Breakdown by (anio, mes, medico) for Citas & TableData
+    print("6/7. Agrupando médicos y tabla de datos...")
+    cur.execute(f'''
     SELECT 
         EXTRACT(year FROM c.fecha_hora)::int as anio,
         EXTRACT(month FROM c.fecha_hora)::int as mes,
@@ -329,7 +327,7 @@ def sync_data():
     LEFT JOIN especialidad e ON e.especialidad = COALESCE(c.especialidad, t.especialidad)
     LEFT JOIN servicio s ON s.servicio = c.servicio AND s.concepto = c.concepto
     WHERE c.concepto = 'HONO' AND c.estado = 'A' AND t.tercero NOT IN ('55555')
-      AND c.fecha_hora >= '2024-01-01 00:00:00' AND c.fecha_hora <= CURRENT_TIMESTAMP
+      AND c.fecha_hora >= '{start_date}' AND c.fecha_hora <= LEAST('{end_date}'::timestamp, CURRENT_TIMESTAMP)
     GROUP BY anio, mes, medico, esp
     ORDER BY anio DESC, mes DESC, total_hono DESC;
     ''')
@@ -360,9 +358,9 @@ def sync_data():
             'control': ctrl
         })
 
-    # 8. Attendance Aggregations for Gestión de Asistencias (AttendanceView)
-    print("8/8. Extrayendo datos de asistencia por año, mes, especialidad y especialista...")
-    cur.execute('''
+    # 7. Attendance Aggregations
+    print(f"7/7. Extrayendo datos de asistencia ({filter_label})...")
+    cur.execute(f'''
     SELECT 
         EXTRACT(year FROM c.fecha_hora)::int as anio,
         EXTRACT(month FROM c.fecha_hora)::int as mes,
@@ -380,31 +378,30 @@ def sync_data():
     LEFT JOIN especialidad e ON e.especialidad = COALESCE(c.especialidad, t.especialidad)
     LEFT JOIN servicio s ON s.servicio = c.servicio AND s.concepto = c.concepto
     WHERE c.concepto = 'HONO' AND c.estado = 'A' AND t.tercero NOT IN ('55555')
-      AND c.fecha_hora >= '2024-01-01 00:00:00' AND c.fecha_hora <= CURRENT_TIMESTAMP
+      AND c.fecha_hora >= '{start_date}' AND c.fecha_hora <= LEAST('{end_date}'::timestamp, CURRENT_TIMESTAMP)
     GROUP BY anio, mes, esp, med, cumplida, tipo;
     ''')
 
-    attendance_by_ym = {str(y): {m: {'total': 0, 'si': {'total': 0, 'primeraVez': 0, 'control': 0}, 'no': {'total': 0, 'primeraVez': 0, 'control': 0}} for m in MESES if m} for y in [2026, 2025, 2024]}
+    attendance_by_ym = {str(target_year): {m: {'total': 0, 'si': {'total': 0, 'primeraVez': 0, 'control': 0}, 'no': {'total': 0, 'primeraVez': 0, 'control': 0}} for m in MESES if m}}
     attendance_by_spec = {}
     attendance_by_doc = {}
 
     for anio, mes, esp, med, cumplida, tipo, count in cur.fetchall():
-        if anio not in [2024, 2025, 2026] or mes < 1 or mes > 12:
+        if mes < 1 or mes > 12:
             continue
         anio_str = str(anio)
         mes_nom = MESES[mes]
         side = 'si' if cumplida else 'no'
 
-        # Update YM
-        ym_entry = attendance_by_ym[anio_str][mes_nom]
-        ym_entry['total'] += count
-        ym_entry[side]['total'] += count
-        if tipo == '1ra Vez':
-            ym_entry[side]['primeraVez'] += count
-        elif tipo == 'Control':
-            ym_entry[side]['control'] += count
+        if anio_str in attendance_by_ym and mes_nom in attendance_by_ym[anio_str]:
+            ym_entry = attendance_by_ym[anio_str][mes_nom]
+            ym_entry['total'] += count
+            ym_entry[side]['total'] += count
+            if tipo == '1ra Vez':
+                ym_entry[side]['primeraVez'] += count
+            elif tipo == 'Control':
+                ym_entry[side]['control'] += count
 
-        # Update Specialty
         spec_key = f'{anio}_{mes}_{esp}'
         if spec_key not in attendance_by_spec:
             attendance_by_spec[spec_key] = {
@@ -419,7 +416,6 @@ def sync_data():
         elif tipo == 'Control':
             attendance_by_spec[spec_key][side]['control'] += count
 
-        # Update Specialist
         doc_key = f'{anio}_{mes}_{med}'
         if doc_key not in attendance_by_doc:
             attendance_by_doc[doc_key] = {
@@ -434,84 +430,108 @@ def sync_data():
         elif tipo == 'Control':
             attendance_by_doc[doc_key][side]['control'] += count
 
-    # Ensure specialists and tableData include doctors who have orders
-    existing_spec_names = {s['name'] for s in specialists}
-    for med, esp in doctors_with_orders:
-        if med and med not in existing_spec_names:
-            specialists.append({'id': '', 'name': med, 'specialty': esp})
-            existing_spec_names.add(med)
-            if esp and esp not in specialties:
-                specialties.append(esp)
+    # Cargar archivo existente para hacer merge limpio
+    out_file = 'src/data/centralEspecialistasData.json'
+    if os.path.exists(out_file):
+        try:
+            with open(out_file, 'r', encoding='utf-8') as f:
+                result = json.load(f)
+        except Exception:
+            result = {}
+    else:
+        result = {}
 
-    existing_table_keys = {(r['anio'], r['mes'], r['especialista']) for r in table_data}
-    current_year = datetime.now().year
-    current_month = datetime.now().month
-    for key, ovals in orders_by_specialist.items():
-        parts = key.split('_')
-        anio_int = int(parts[0])
-        mes_int = int(parts[1])
-        doc_name = '_'.join(parts[2:])
-        if anio_int == current_year and mes_int > current_month:
-            continue
-        mes_nom = MESES[mes_int]
-        if (anio_int, mes_nom, doc_name) not in existing_table_keys:
-            doc_spec = next((s['specialty'] for s in specialists if s['name'] == doc_name), 'MEDICINA GENERAL')
-            table_data.append({
-                'anio': anio_int,
-                'mes': mes_nom,
-                'especialista': doc_name,
-                'especialidad': doc_spec,
-                'totalCitas': 0,
-                'realizadas': 0,
-                'primeraVez': 0,
-                'control': 0
-            })
-            existing_table_keys.add((anio_int, mes_nom, doc_name))
+    if 'years' not in result: result['years'] = [2026, 2025, 2024]
+    if 'months' not in result: result['months'] = [m for m in MESES if m]
+    if 'orderingGroups' not in result:
+        result['orderingGroups'] = ['Medicamentos', 'Laboratorio Clínico', 'Honorarios Médicos', 'Procedimientos Quirúrgicos', 'Ecografías', 'Imágenes Diagnósticas']
 
-    # Build final result JSON structure
-    print("Consolidando dataset central...")
-    result = {
-        'years': [2026, 2025, 2024],
-        'months': [m for m in MESES if m],
-        'specialists': specialists,
-        'specialties': specialties,
-        'orderingGroups': ['Medicamentos', 'Laboratorio Clínico', 'Honorarios Médicos', 'Procedimientos Quirúrgicos', 'Ecografías', 'Imágenes Diagnósticas'],
-        'dataByYearMonth': {},
-        'ordersBySpecialty': orders_by_specialty,
-        'ordersBySpecialist': orders_by_specialist,
-        'dailyTrend': daily_by_year,
-        'bySpecialty': by_specialty,
-        'bySpecialist': by_specialist,
-        'tableData': table_data,
-        'attendanceByYM': attendance_by_ym,
-        'attendanceBySpecialty': attendance_by_spec,
-        'attendanceBySpecialist': attendance_by_doc
-    }
+    if 'dataByYearMonth' not in result: result['dataByYearMonth'] = {}
+    if str(target_year) not in result['dataByYearMonth']: result['dataByYearMonth'][str(target_year)] = {}
 
-    cur_year = datetime.now().year
-    cur_month = datetime.now().month
+    if 'ordersBySpecialty' not in result: result['ordersBySpecialty'] = {}
+    if 'ordersBySpecialist' not in result: result['ordersBySpecialist'] = {}
+    if 'bySpecialty' not in result: result['bySpecialty'] = {}
+    if 'bySpecialist' not in result: result['bySpecialist'] = {}
+    if 'tableData' not in result: result['tableData'] = []
+    if 'attendanceByYM' not in result: result['attendanceByYM'] = {}
+    if str(target_year) not in result['attendanceByYM']: result['attendanceByYM'][str(target_year)] = {}
+    if 'attendanceBySpecialty' not in result: result['attendanceBySpecialty'] = {}
+    if 'attendanceBySpecialist' not in result: result['attendanceBySpecialist'] = {}
 
-    # Filter table_data to exclude future months
-    table_data = [
-        r for r in table_data 
-        if not (r['anio'] == cur_year and MESES.index(r['mes']) > cur_month)
-    ]
+    if target_month_num is not None:
+        # Merge de UN SOLO MES
+        # 1. tableData
+        result['tableData'] = [
+            r for r in result['tableData']
+            if not (r.get('anio') == target_year and r.get('mes') == target_month_name)
+        ]
+        result['tableData'].extend(table_data)
 
-    for m_idx in range(cur_month + 1, 13):
-        m_name = MESES[m_idx]
-        if str(cur_year) in attendance_by_ym and m_name in attendance_by_ym[str(cur_year)]:
-            del attendance_by_ym[str(cur_year)][m_name]
+        # 2. dataByYearMonth
+        cdata = citas_monthly.get((target_year, target_month_num), {'totalHonorarios': 0, 'consultasRealizadas': 0, 'consultasPrimeraVez': 0, 'consultasControl': 0})
+        odata = orders_monthly.get((target_year, target_month_num), {'medicamentos': 0, 'laboratorios': 0, 'honorarios': 0, 'procedimientos': 0, 'ecografias': 0, 'imagenes': 0, 'total': 0})
+        result['dataByYearMonth'][str(target_year)][target_month_name] = {
+            'totalHonorarios': cdata['totalHonorarios'],
+            'totalLaboratorios': odata['laboratorios'],
+            'totalMedicamentos': odata['medicamentos'],
+            'totalConsultasRealizadas': cdata['consultasRealizadas'],
+            'totalConsultasPrimeraVez': cdata['consultasPrimeraVez'],
+            'totalConsultasControl': cdata['consultasControl'],
+            'orders': {
+                'medicamentos': odata['medicamentos'],
+                'laboratorios': odata['laboratorios'],
+                'honorarios': odata['honorarios'],
+                'procedimientos': odata['procedimientos'],
+                'ecografias': odata['ecografias'],
+                'imagenes': odata['imagenes']
+            }
+        }
 
-    for anio in [2026, 2025, 2024]:
-        result['dataByYearMonth'][str(anio)] = {}
+        # 3. Diccionarios de desglose
+        prefix = f'{target_year}_{target_month_num}_'
+        for f_name, new_dict in [
+            ('ordersBySpecialty', orders_by_specialty),
+            ('ordersBySpecialist', orders_by_specialist),
+            ('bySpecialty', by_specialty),
+            ('bySpecialist', by_specialist),
+            ('attendanceBySpecialty', attendance_by_spec),
+            ('attendanceBySpecialist', attendance_by_doc)
+        ]:
+            keys_to_del = [k for k in result[f_name].keys() if k.startswith(prefix)]
+            for k in keys_to_del: del result[f_name][k]
+            result[f_name].update(new_dict)
+
+        # 4. attendanceByYM
+        if target_month_name in attendance_by_ym.get(str(target_year), {}):
+            result['attendanceByYM'][str(target_year)][target_month_name] = attendance_by_ym[str(target_year)][target_month_name]
+
+    else:
+        # Merge de TODO EL AÑO
+        result['tableData'] = [r for r in result['tableData'] if r.get('anio') != target_year]
+        result['tableData'].extend(table_data)
+
+        prefix = f'{target_year}_'
+        for f_name, new_dict in [
+            ('ordersBySpecialty', orders_by_specialty),
+            ('ordersBySpecialist', orders_by_specialist),
+            ('bySpecialty', by_specialty),
+            ('bySpecialist', by_specialist),
+            ('attendanceBySpecialty', attendance_by_spec),
+            ('attendanceBySpecialist', attendance_by_doc)
+        ]:
+            keys_to_del = [k for k in result[f_name].keys() if k.startswith(prefix)]
+            for k in keys_to_del: del result[f_name][k]
+            result[f_name].update(new_dict)
+
+        result['attendanceByYM'][str(target_year)] = attendance_by_ym.get(str(target_year), {})
+
+        result['dataByYearMonth'][str(target_year)] = {}
         for mes in range(1, 13):
-            if anio == cur_year and mes > cur_month:
-                continue
             mes_nombre = MESES[mes]
-            cdata = citas_monthly.get((anio, mes), {'totalHonorarios': 0, 'consultasRealizadas': 0, 'consultasPrimeraVez': 0, 'consultasControl': 0})
-            odata = orders_monthly.get((anio, mes), {'medicamentos': 0, 'laboratorios': 0, 'honorarios': 0, 'procedimientos': 0, 'ecografias': 0, 'imagenes': 0, 'total': 0})
-            
-            result['dataByYearMonth'][str(anio)][mes_nombre] = {
+            cdata = citas_monthly.get((target_year, mes), {'totalHonorarios': 0, 'consultasRealizadas': 0, 'consultasPrimeraVez': 0, 'consultasControl': 0})
+            odata = orders_monthly.get((target_year, mes), {'medicamentos': 0, 'laboratorios': 0, 'honorarios': 0, 'procedimientos': 0, 'ecografias': 0, 'imagenes': 0, 'total': 0})
+            result['dataByYearMonth'][str(target_year)][mes_nombre] = {
                 'totalHonorarios': cdata['totalHonorarios'],
                 'totalLaboratorios': odata['laboratorios'],
                 'totalMedicamentos': odata['medicamentos'],
@@ -528,13 +548,30 @@ def sync_data():
                 }
             }
 
-    os.makedirs('src/data', exist_ok=True)
-    with open('src/data/centralEspecialistasData.json', 'w', encoding='utf-8') as f:
+    # Actualizar especialistas y especialidades
+    spec_names = {s['name']: s for s in result.get('specialists', [])}
+    for s in specialists:
+        spec_names[s['name']] = s
+    result['specialists'] = sorted(list(spec_names.values()), key=lambda x: x['name'])
+
+    all_specs = set(result.get('specialties', []))
+    all_specs.update(specialties)
+    result['specialties'] = sorted(list(all_specs))
+
+    with open(out_file, 'w', encoding='utf-8') as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
 
-    print(f"Sincronización completada exitosamente en src/data/centralEspecialistasData.json en {time.time() - t0:.2f}s")
+    print(f"Sincronización completada exitosamente en {out_file} en {time.time() - t0:.2f}s")
     cur.close()
     conn.close()
 
 if __name__ == '__main__':
-    sync_data()
+    parser = argparse.ArgumentParser(description="Sincronizar Central de Especialistas")
+    parser.add_argument('--year', default='2026', help="Año a sincronizar")
+    parser.add_argument('--month', default='Todos los Meses', help="Mes a sincronizar")
+    args, _ = parser.parse_known_args()
+
+    sync_data(
+        target_year=int(args.year) if str(args.year).isdigit() else 2026,
+        target_month=args.month
+    )
