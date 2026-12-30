@@ -9,6 +9,15 @@ import './styles.css';
 
 const fmt = (v) => Number(v || 0).toLocaleString('es-CO');
 const percentage = (v, total) => (total > 0 ? (v / total) * 100 : 0);
+const alphabeticalCollator = new Intl.Collator('es', { sensitivity: 'base', numeric: true });
+
+function sortOptionsAlphabetically(options) {
+  const getName = (option) => {
+    if (typeof option !== 'object' || option === null) return String(option);
+    return String(option.name ?? option.value ?? option.label ?? '');
+  };
+  return [...options].sort((a, b) => alphabeticalCollator.compare(getName(a), getName(b)));
+}
 
 const MONTH_NAMES = [
   'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
@@ -674,7 +683,7 @@ function GroupOrdersDetailModal({
       'Ecografías',
       'Imágenes Diagnósticas'
     ];
-    return ['ALL', ...base];
+    return ['ALL', ...sortOptionsAlphabetically(base)];
   }, [dbData]);
 
   useEffect(() => {
@@ -2729,12 +2738,12 @@ function AttendanceView() {
     const list = diagData.diagnosticsList?.length ? diagData.diagnosticsList : initialDiagnosticsList;
     return [
       'Todos los Diagnósticos',
-      ...list.map((d) => ({
+      ...sortOptionsAlphabetically(list.map((d) => ({
         value: d.name,
         name: d.name,
         count: d.count,
         label: `${d.name} (${fmt(d.count)})`,
-      }))
+      })))
     ];
   }, [diagData]);
 
@@ -2767,7 +2776,7 @@ function AttendanceView() {
     return ['Todos los Meses', ...months];
   }, [year]);
 
-  // Compute specialty options sorted de mayor a menor with appointment counts
+  // Compute specialty options in alphabetical order with appointment counts
   const specialtyOptions = useMemo(() => {
     const counts = {};
     const mIdx = month !== 'Todos los Meses' ? MONTH_NAMES.indexOf(month) + 1 : null;
@@ -2785,19 +2794,19 @@ function AttendanceView() {
       }
     });
 
-    const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1]);
-    const totalAll = sorted.reduce((acc, curr) => acc + curr[1], 0);
+    const entries = Object.entries(counts);
+    const totalAll = entries.reduce((acc, curr) => acc + curr[1], 0);
 
     return [
       { value: 'Todas las Especialidades', label: `Todas las Especialidades (${fmt(totalAll)})` },
-      ...sorted.map(([spec, count]) => ({
+      ...sortOptionsAlphabetically(entries.map(([spec, count]) => ({
         value: spec,
         label: `${spec} (${fmt(count)})`,
-      }))
+      })))
     ];
   }, [year, month]);
 
-  // Compute specialist options sorted de mayor a menor with appointment counts
+  // Compute specialist options in alphabetical order with appointment counts
   const specialistOptions = useMemo(() => {
     const counts = {};
     const mIdx = month !== 'Todos los Meses' ? MONTH_NAMES.indexOf(month) + 1 : null;
@@ -2834,18 +2843,15 @@ function AttendanceView() {
       }
     });
 
-    const sorted = Object.entries(counts).sort((a, b) => {
-      if (b[1] !== a[1]) return b[1] - a[1];
-      return a[0].localeCompare(b[0]);
-    });
-    const totalAll = sorted.reduce((acc, curr) => acc + curr[1], 0);
+    const entries = Object.entries(counts);
+    const totalAll = entries.reduce((acc, curr) => acc + curr[1], 0);
 
     return [
       { value: 'Todos los Especialistas', label: `Todos los Especialistas (${fmt(totalAll)})` },
-      ...sorted.map(([doc, count]) => ({
+      ...sortOptionsAlphabetically(entries.map(([doc, count]) => ({
         value: doc,
         label: `${doc} (${fmt(count)})`,
-      }))
+      })))
     ];
   }, [dbData, year, month, specialty]);
 
@@ -3484,8 +3490,7 @@ function ProcedimientosView() {
   const yearOptions = useMemo(() => (dbData.years || [2026]).map(String), [dbData]);
   const monthOptions = useMemo(() => ['Todos los Meses', ...MONTH_NAMES], []);
 
-  // Procedure options sorted by volume
-  // Procedure options sorted by volume, keeping all known procedures in filter
+  // Keep all known procedures in the filter and show them alphabetically.
   const procedureOptions = useMemo(() => {
     const counts = {};
     (dbData.topProcedures || []).forEach((p) => {
@@ -3500,19 +3505,19 @@ function ProcedimientosView() {
       const name = r.procedimiento;
       counts[name] = (counts[name] || 0) + (r.totalProcedimientos || 0);
     });
-    const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-    const totalAll = sorted.reduce((acc, curr) => acc + curr[1], 0);
+    const entries = Object.entries(counts);
+    const totalAll = entries.reduce((acc, curr) => acc + curr[1], 0);
     return [
       { value: 'Todos los Procedimientos', label: `Todos los Procedimientos (${fmt(totalAll)})` },
-      ...sorted.map(([procName, count]) => ({
+      ...sortOptionsAlphabetically(entries.map(([procName, count]) => ({
         value: procName,
         label: `${procName.length > 55 ? procName.slice(0, 52) + '...' : procName} (${fmt(count)})`,
         count,
-      }))
+      })))
     ];
   }, [dbData, year, month, specialist, specialty]);
 
-  // Specialty options sorted by volume, keeping all known specialties in filter
+  // Keep all known specialties in the filter and show them alphabetically.
   const specialtyOptions = useMemo(() => {
     const counts = {};
     (dbData.specialties || []).forEach((spec) => {
@@ -3524,19 +3529,19 @@ function ProcedimientosView() {
       if (month !== 'Todos los Meses' && r.mes !== month) return;
       counts[r.especialidad] = (counts[r.especialidad] || 0) + (r.totalProcedimientos || 0);
     });
-    const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-    const totalAll = sorted.reduce((acc, curr) => acc + curr[1], 0);
+    const entries = Object.entries(counts);
+    const totalAll = entries.reduce((acc, curr) => acc + curr[1], 0);
     return [
       { value: 'Todas las Especialidades', label: `Todas las Especialidades (${fmt(totalAll)})` },
-      ...sorted.map(([spec, count]) => ({
+      ...sortOptionsAlphabetically(entries.map(([spec, count]) => ({
         value: spec,
         label: `${spec} (${fmt(count)})`,
         count,
-      }))
+      })))
     ];
   }, [dbData, year, month]);
 
-  // Specialist options sorted by volume, keeping all known specialists in filter
+  // Keep all known specialists in the filter and show them alphabetically.
   const specialistOptions = useMemo(() => {
     const counts = {};
     (dbData.specialists || []).forEach((doc) => {
@@ -3549,15 +3554,15 @@ function ProcedimientosView() {
       if (specialty !== 'Todas las Especialidades' && r.especialidad !== specialty) return;
       counts[r.especialista] = (counts[r.especialista] || 0) + (r.totalProcedimientos || 0);
     });
-    const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-    const totalAll = sorted.reduce((acc, curr) => acc + curr[1], 0);
+    const entries = Object.entries(counts);
+    const totalAll = entries.reduce((acc, curr) => acc + curr[1], 0);
     return [
       { value: 'Todos los Especialistas', label: `Todos los Especialistas (${fmt(totalAll)})` },
-      ...sorted.map(([doc, count]) => ({
+      ...sortOptionsAlphabetically(entries.map(([doc, count]) => ({
         value: doc,
         label: `${doc} (${fmt(count)})`,
         count,
-      }))
+      })))
     ];
   }, [dbData, year, month, specialty]);
 
@@ -4269,12 +4274,12 @@ function Dashboard({ activePage, setActivePage }) {
       : (diagData.diagnosticsList?.length ? diagData.diagnosticsList : initialDiagnosticsList);
     return [
       'Todos los Diagnósticos',
-      ...list.map((d) => ({
+      ...sortOptionsAlphabetically(list.map((d) => ({
         value: d.name,
         name: d.name,
         count: d.count,
         label: `${d.name} (${fmt(d.count)})`,
-      }))
+      })))
     ];
   }, [dbData, diagData]);
 
@@ -4282,13 +4287,13 @@ function Dashboard({ activePage, setActivePage }) {
     const list = dbData.proceduresList || [];
     return [
       'Todos los Procedimientos',
-      ...list.map((p) => ({
+      ...sortOptionsAlphabetically(list.map((p) => ({
         value: p.name,
         name: p.name,
         code: p.code,
         count: p.count,
         label: `${p.name} (${fmt(p.count)})`,
-      }))
+      })))
     ];
   }, [dbData]);
 
@@ -4409,7 +4414,7 @@ function Dashboard({ activePage, setActivePage }) {
     return ['Todos los Meses', ...allowed];
   }, [dbData, year]);
 
-  // Compute specialty options sorted de mayor a menor with appointment counts
+  // Compute specialty options in alphabetical order with appointment counts
   const specialtyOptions = useMemo(() => {
     const counts = {};
     const mIdx = month !== 'Todos los Meses' ? MONTH_NAMES.indexOf(month) + 1 : null;
@@ -4427,20 +4432,20 @@ function Dashboard({ activePage, setActivePage }) {
       }
     });
 
-    const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1]);
-    const totalAll = sorted.reduce((acc, curr) => acc + curr[1], 0);
+    const entries = Object.entries(counts);
+    const totalAll = entries.reduce((acc, curr) => acc + curr[1], 0);
 
     return [
       { value: 'Todas las Especialidades', label: `Todas las Especialidades (${fmt(totalAll)})` },
-      ...sorted.map(([spec, count]) => ({
+      ...sortOptionsAlphabetically(entries.map(([spec, count]) => ({
         value: spec,
         label: `${spec} (${fmt(count)})`,
         count,
-      }))
+      })))
     ];
   }, [dbData, year, month]);
 
-  // Compute specialist options sorted de mayor a menor with appointment counts
+  // Compute specialist options in alphabetical order with appointment counts
   const specialistOptions = useMemo(() => {
     const counts = {};
     const mIdx = month !== 'Todos los Meses' ? MONTH_NAMES.indexOf(month) + 1 : null;
@@ -4477,19 +4482,16 @@ function Dashboard({ activePage, setActivePage }) {
       }
     });
 
-    const sorted = Object.entries(counts).sort((a, b) => {
-      if (b[1] !== a[1]) return b[1] - a[1];
-      return a[0].localeCompare(b[0]);
-    });
-    const totalAll = sorted.reduce((acc, curr) => acc + curr[1], 0);
+    const entries = Object.entries(counts);
+    const totalAll = entries.reduce((acc, curr) => acc + curr[1], 0);
 
     return [
       { value: 'Todos los Especialistas', label: `Todos los Especialistas (${fmt(totalAll)})` },
-      ...sorted.map(([doc, count]) => ({
+      ...sortOptionsAlphabetically(entries.map(([doc, count]) => ({
         value: doc,
         label: `${doc} (${fmt(count)})`,
         count,
-      }))
+      })))
     ];
   }, [dbData, year, month, specialty]);
 
@@ -4502,7 +4504,7 @@ function Dashboard({ activePage, setActivePage }) {
       'Ecografías',
       'Imágenes Diagnósticas'
     ];
-    return ['Grupo de Ordenamiento', ...groups];
+    return ['Grupo de Ordenamiento', ...sortOptionsAlphabetically(groups)];
   }, [dbData]);
 
   const monthIndex = MONTH_NAMES.indexOf(month) + 1;
