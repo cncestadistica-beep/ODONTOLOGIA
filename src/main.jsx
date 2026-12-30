@@ -9,6 +9,15 @@ import './styles.css';
 
 const fmt = (v) => Number(v || 0).toLocaleString('es-CO');
 const percentage = (v, total) => (total > 0 ? (v / total) * 100 : 0);
+const alphabeticalCollator = new Intl.Collator('es', { sensitivity: 'base', numeric: true });
+
+function sortOptionsAlphabetically(options) {
+  const getName = (option) => {
+    if (typeof option !== 'object' || option === null) return String(option);
+    return String(option.name ?? option.value ?? option.label ?? '');
+  };
+  return [...options].sort((a, b) => alphabeticalCollator.compare(getName(a), getName(b)));
+}
 
 const MONTH_NAMES = [
   'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
@@ -81,7 +90,7 @@ function Icon({ name, size = 18 }) {
     stethoscope: (
       <>
         <path d="M6 3v5a4 4 0 0 0 8 0V3M4 3h4M12 3h4" />
-        <path d="M14 15a4 4 0 1 0 8 0v-2a2 2 0 0 0-4 0v2" />
+        <path d="M14 15a4 4 0 1 0 8 0v-2a2 2 0 0 0 -4 0v2" />
       </>
     ),
     grid: (
@@ -381,9 +390,9 @@ function OrdersChart({ bars, month, year, theme = 'green', onOpenOrdersModal }) 
             <span
               key={bar.label}
               className="y-label-interactive"
-              onClick={() => onOpenOrdersModal && onOpenOrdersModal(bar.label)}
-              onDoubleClick={() => onOpenOrdersModal && onOpenOrdersModal(bar.label)}
-              title={`Doble clic para ver órdenes de ${bar.label}`}
+              onClick={() => onOpenOrdersModal && onOpenOrdersModal({ group: bar.label, count: bar.value, month, year })}
+              onDoubleClick={() => onOpenOrdersModal && onOpenOrdersModal({ group: bar.label, count: bar.value, month, year })}
+              title={`Doble clic para ver órdenes de ${bar.label} (${fmt(bar.value)} órdenes)`}
             >
               {bar.label}
             </span>
@@ -404,8 +413,8 @@ function OrdersChart({ bars, month, year, theme = 'green', onOpenOrdersModal }) 
                   key={bar.label}
                   className={`bar ${bar.color} bar-interactive-order`}
                   style={{ width: `${widthPct}%`, cursor: 'pointer' }}
-                  onClick={() => onOpenOrdersModal && onOpenOrdersModal(bar.label)}
-                  onDoubleClick={() => onOpenOrdersModal && onOpenOrdersModal(bar.label)}
+                  onClick={() => onOpenOrdersModal && onOpenOrdersModal({ group: bar.label, count: bar.value, month, year })}
+                  onDoubleClick={() => onOpenOrdersModal && onOpenOrdersModal({ group: bar.label, count: bar.value, month, year })}
                   title={`Doble clic para ver pacientes, cédulas y qué se ordenó en ${bar.label} (${fmt(bar.value)} órdenes)`}
                 >
                   <span className={`bar-value-tag ${isInside ? 'inside' : ''}`}>
@@ -420,7 +429,15 @@ function OrdersChart({ bars, month, year, theme = 'green', onOpenOrdersModal }) 
               <span key={tick}>{tick >= 1000 ? `${(tick / 1000).toFixed(0)}k` : tick}</span>
             ))}
           </div>
-          <div className="axis-title">Total Órdenes</div>
+          <div
+            className="axis-title"
+            style={{ cursor: 'pointer' }}
+            onClick={() => onOpenOrdersModal && onOpenOrdersModal({ group: 'ALL', count: bars.reduce((s, b) => s + (b.value || 0), 0), month, year })}
+            onDoubleClick={() => onOpenOrdersModal && onOpenOrdersModal({ group: 'ALL', count: bars.reduce((s, b) => s + (b.value || 0), 0), month, year })}
+            title="Doble clic para ver el listado completo de órdenes"
+          >
+            Total Órdenes
+          </div>
         </div>
       </div>
       <div className="legend">
@@ -428,9 +445,9 @@ function OrdersChart({ bars, month, year, theme = 'green', onOpenOrdersModal }) 
           <span
             key={bar.label}
             style={{ cursor: 'pointer' }}
-            onClick={() => onOpenOrdersModal && onOpenOrdersModal(bar.label)}
-            onDoubleClick={() => onOpenOrdersModal && onOpenOrdersModal(bar.label)}
-            title={`Ver órdenes de ${bar.label}`}
+            onClick={() => onOpenOrdersModal && onOpenOrdersModal({ group: bar.label, count: bar.value, month, year })}
+            onDoubleClick={() => onOpenOrdersModal && onOpenOrdersModal({ group: bar.label, count: bar.value, month, year })}
+            title={`Ver órdenes de ${bar.label} (${fmt(bar.value)} órdenes)`}
           >
             <i className={`legend-dot ${bar.color ? bar.color.replace('bar-', '') : 'primary'}`} />
             {bar.label}
@@ -501,6 +518,96 @@ function normalizeOrderGroup(o) {
   return 'Otros';
 }
 
+const GROUP_TO_CANONICAL_KEY = {
+  'Medicamentos': 'medicamentos',
+  'Laboratorio Clínico': 'laboratorios',
+  'Honorarios Médicos': 'honorarios',
+  'Procedimientos Quirúrgicos': 'procedimientos',
+  'Ecografías': 'ecografias',
+  'Imágenes Diagnósticas': 'imagenes'
+};
+
+const detailOrdersCache = new Map();
+
+function getCanonicalGroupOrders(dbData, { year = '2026', month = 'Todos los Meses', group = 'ALL', specialist = 'Todos los Especialistas', specialty = 'Todas las Especialidades' }) {
+  if (!dbData) return 0;
+  const gKey = group && group !== 'ALL' && group !== 'Grupo de Ordenamiento' ? GROUP_TO_CANONICAL_KEY[group] : null;
+
+  // 1. Specialist filter
+  if (specialist && specialist !== 'Todos los Especialistas' && dbData.ordersBySpecialist) {
+    let sum = 0;
+    const curYear = new Date().getFullYear();
+    const curMonthIdx = new Date().getMonth();
+    const maxM = Number(year) === curYear ? (curMonthIdx + 1) : 12;
+    const monthsToCheck = month && month !== 'Todos los Meses' ? [MONTH_NAMES.indexOf(month) + 1] : Array.from({ length: maxM }, (_, i) => i + 1);
+
+    monthsToCheck.forEach((mIdx) => {
+      const key = `${year}_${mIdx}_${specialist}`;
+      const o = dbData.ordersBySpecialist[key];
+      if (o) {
+        if (gKey) {
+          sum += Number(o[gKey]) || 0;
+        } else {
+          sum += (Number(o.medicamentos) || 0) + (Number(o.laboratorios) || 0) + (Number(o.honorarios) || 0) + (Number(o.procedimientos) || 0) + (Number(o.ecografias) || 0) + (Number(o.imagenes) || 0);
+        }
+      }
+    });
+    return sum;
+  }
+
+  // 2. Specialty filter
+  if (specialty && specialty !== 'Todas las Especialidades' && dbData.ordersBySpecialty) {
+    let sum = 0;
+    const curYear = new Date().getFullYear();
+    const curMonthIdx = new Date().getMonth();
+    const maxM = Number(year) === curYear ? (curMonthIdx + 1) : 12;
+    const monthsToCheck = month && month !== 'Todos los Meses' ? [MONTH_NAMES.indexOf(month) + 1] : Array.from({ length: maxM }, (_, i) => i + 1);
+
+    monthsToCheck.forEach((mIdx) => {
+      const key = `${year}_${mIdx}_${specialty}`;
+      const o = dbData.ordersBySpecialty[key];
+      if (o) {
+        if (gKey) {
+          sum += Number(o[gKey]) || 0;
+        } else {
+          sum += (Number(o.medicamentos) || 0) + (Number(o.laboratorios) || 0) + (Number(o.honorarios) || 0) + (Number(o.procedimientos) || 0) + (Number(o.ecografias) || 0) + (Number(o.imagenes) || 0);
+        }
+      }
+    });
+    return sum;
+  }
+
+  // 3. Year & Month from dataByYearMonth
+  const ymData = dbData.dataByYearMonth?.[year] || {};
+  if (month && month !== 'Todos los Meses') {
+    const mData = ymData[month];
+    if (!mData?.orders) return 0;
+    if (gKey) {
+      return Number(mData.orders[gKey]) || 0;
+    }
+    return Object.values(mData.orders).reduce((acc, curr) => acc + (Number(curr) || 0), 0);
+  }
+
+  // All months in year
+  const curYear = new Date().getFullYear();
+  const curMonthIdx = new Date().getMonth();
+  const maxMonthIdx = Number(year) === curYear ? curMonthIdx : 11;
+  const allowed = MONTH_NAMES.slice(0, maxMonthIdx + 1);
+
+  let sum = 0;
+  allowed.forEach((m) => {
+    const mData = ymData[m];
+    if (mData?.orders) {
+      if (gKey) {
+        sum += Number(mData.orders[gKey]) || 0;
+      } else {
+        sum += Object.values(mData.orders).reduce((acc, curr) => acc + (Number(curr) || 0), 0);
+      }
+    }
+  });
+  return sum;
+}
+
 function GroupOrdersDetailModal({
   groupInfo,
   year = '2026',
@@ -527,6 +634,27 @@ function GroupOrdersDetailModal({
   const [rowsPerPage, setRowsPerPage] = useState(25);
   const [sortField, setSortField] = useState('paciente');
   const [sortAsc, setSortAsc] = useState(true);
+
+  const canonicalCount = useMemo(() => {
+    if (
+      typeof groupInfo === 'object' &&
+      groupInfo.count !== undefined &&
+      groupInfo.count !== null &&
+      groupInfo.group === selectedGroup &&
+      (groupInfo.month || 'Todos los Meses') === selectedM &&
+      (groupInfo.specialist || 'Todos los Especialistas') === selectedDoc
+    ) {
+      return Number(groupInfo.count) || 0;
+    }
+
+    return getCanonicalGroupOrders(dbData, {
+      year,
+      month: selectedM,
+      group: selectedGroup,
+      specialist: selectedDoc,
+      specialty
+    });
+  }, [groupInfo, selectedGroup, selectedM, selectedDoc, specialty, year, dbData]);
 
   useEffect(() => {
     const handleKeyDown = (e) => {
@@ -555,7 +683,7 @@ function GroupOrdersDetailModal({
       'Ecografías',
       'Imágenes Diagnósticas'
     ];
-    return ['ALL', ...base];
+    return ['ALL', ...sortOptionsAlphabetically(base)];
   }, [dbData]);
 
   useEffect(() => {
@@ -567,9 +695,16 @@ function GroupOrdersDetailModal({
         const detailDir = activePage === 'cisen' ? 'citas_cisen' : activePage === 'odontologia' ? 'citas_odonto' : 'citas';
 
         if (selectedM && selectedM !== 'Todos los Meses') {
-          const res = await fetch(`/data/${detailDir}/${year}_${selectedM}.json`);
+          const cacheKey = `${detailDir}_${year}_${selectedM}`;
+          if (detailOrdersCache.has(cacheKey)) {
+            setRawCitasMap({ [selectedM]: detailOrdersCache.get(cacheKey) });
+            setLoading(false);
+            return;
+          }
+          const res = await fetch(`/data/${detailDir}/${year}_${selectedM}.json?v=${Date.now()}`, { cache: 'no-cache' });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const data = await res.json();
+          detailOrdersCache.set(cacheKey, data);
           setRawCitasMap({ [selectedM]: data });
           setLoading(false);
         } else {
@@ -580,18 +715,42 @@ function GroupOrdersDetailModal({
             monthsToFetch = monthsToFetch.filter((_, idx) => idx <= curMonthIdx);
           }
           const map = {};
-          await Promise.all(
-            monthsToFetch.map(async (m) => {
-              try {
-                const r = await fetch(`/data/${detailDir}/${year}_${m}.json`);
-                if (r.ok) {
-                  map[m] = await r.json();
+          const toDownload = [];
+          monthsToFetch.forEach((m) => {
+            const cacheKey = `${detailDir}_${year}_${m}`;
+            if (detailOrdersCache.has(cacheKey)) {
+              map[m] = detailOrdersCache.get(cacheKey);
+            } else {
+              toDownload.push(m);
+            }
+          });
+
+          for (let i = 0; i < toDownload.length; i += 3) {
+            const batch = toDownload.slice(i, i + 3);
+            await Promise.all(
+              batch.map(async (m) => {
+                const cacheKey = `${detailDir}_${year}_${m}`;
+                try {
+                  const r = await fetch(`/data/${detailDir}/${year}_${m}.json?v=${Date.now()}`, { cache: 'no-cache' });
+                  if (r.ok) {
+                    const d = await r.json();
+                    detailOrdersCache.set(cacheKey, d);
+                    map[m] = d;
+                  }
+                } catch (err) {
+                  console.warn(`Reintentando ${m}...`, err);
+                  try {
+                    const r2 = await fetch(`/data/${detailDir}/${year}_${m}.json`);
+                    if (r2.ok) {
+                      const d2 = await r2.json();
+                      detailOrdersCache.set(cacheKey, d2);
+                      map[m] = d2;
+                    }
+                  } catch (e2) {}
                 }
-              } catch (err) {
-                console.warn(`No se pudo cargar detalle de ${m}:`, err);
-              }
-            })
-          );
+              })
+            );
+          }
           setRawCitasMap(map);
           setLoading(false);
         }
@@ -774,6 +933,16 @@ function GroupOrdersDetailModal({
     document.body.removeChild(link);
   };
 
+  const displayTotalOrders = useMemo(() => {
+    if (searchTerm.trim()) {
+      return filteredOrders.length;
+    }
+    if (canonicalCount > 0) {
+      return canonicalCount;
+    }
+    return filteredOrders.length;
+  }, [canonicalCount, filteredOrders.length, searchTerm]);
+
   const totalQuantity = useMemo(() => {
     return filteredOrders.reduce((acc, curr) => acc + (Number(curr.cantidad) || 1), 0);
   }, [filteredOrders]);
@@ -823,22 +992,35 @@ function GroupOrdersDetailModal({
         <div className="modal-kpis-grid" style={{ gridTemplateColumns: 'repeat(4, 1fr)' }}>
           <div className="modal-kpi-card">
             <span className="kpi-label">Total Órdenes</span>
-            <strong className="kpi-val">{fmt(filteredOrders.length)}</strong>
+            <strong className="kpi-val">
+              {fmt(displayTotalOrders)}
+              {searchTerm.trim() && canonicalCount > 0 && (
+                <span className="kpi-sub-inline" style={{ fontSize: 13, fontWeight: 500, color: '#64748b', marginLeft: 6 }}>
+                  de {fmt(canonicalCount)}
+                </span>
+              )}
+            </strong>
             <span className="kpi-sub">Prescripciones registradas</span>
           </div>
           <div className="modal-kpi-card">
             <span className="kpi-label">Cantidad de Ítems</span>
-            <strong className="kpi-val text-warning">{fmt(totalQuantity)}</strong>
+            <strong className="kpi-val text-warning">
+              {loading && totalQuantity === 0 && canonicalCount > 0 ? fmt(canonicalCount) : fmt(totalQuantity)}
+            </strong>
             <span className="kpi-sub">Unidades / Servicios</span>
           </div>
           <div className="modal-kpi-card">
             <span className="kpi-label">Pacientes Únicos</span>
-            <strong className="kpi-val text-pvez">{fmt(uniquePatientsCount)}</strong>
+            <strong className="kpi-val text-pvez">
+              {loading && uniquePatientsCount === 0 ? <span className="text-muted">...</span> : fmt(uniquePatientsCount)}
+            </strong>
             <span className="kpi-sub">Personas con órdenes</span>
           </div>
           <div className="modal-kpi-card">
             <span className="kpi-label">Médicos Prescriptores</span>
-            <strong className="kpi-val text-ctrl">{fmt(uniqueDocsCount)}</strong>
+            <strong className="kpi-val text-ctrl">
+              {loading && uniqueDocsCount === 0 ? <span className="text-muted">...</span> : fmt(uniqueDocsCount)}
+            </strong>
             <span className="kpi-sub">Especialistas</span>
           </div>
         </div>
@@ -2439,13 +2621,13 @@ function DataTable({
                         onDoubleClick={(e) => {
                           e.stopPropagation();
                           if (onOpenOrdersModal) {
-                            onOpenOrdersModal({ group, specialist: row.especialista, month: row.mes });
+                            onOpenOrdersModal({ group, specialist: row.especialista, month: row.mes, count: row.groupOrders });
                           }
                         }}
                         onClick={(e) => {
                           e.stopPropagation();
                           if (onOpenOrdersModal) {
-                            onOpenOrdersModal({ group, specialist: row.especialista, month: row.mes });
+                            onOpenOrdersModal({ group, specialist: row.especialista, month: row.mes, count: row.groupOrders });
                           }
                         }}
                         title="Doble clic para ver pacientes, cédulas y órdenes de este especialista"
@@ -2517,19 +2699,6 @@ function AttendanceView() {
   const [syncing, setSyncing] = useState(false);
   const [lastSync, setLastSync] = useState(null);
 
-  const handleSyncData = async () => {
-    setSyncing(true);
-    try {
-      const res = await fetch('/api/sync/asistencia', { method: 'POST' });
-      if (res.ok) {
-        setLastSync(new Date().toLocaleTimeString());
-      }
-    } catch (err) {
-      console.error('Error sincronizando asistencia:', err);
-    } finally {
-      setSyncing(false);
-    }
-  };
   const [year, setYear] = useState('2026');
   const [month, setMonth] = useState('Todos los Meses');
   const [specialty, setSpecialty] = useState('Todas las Especialidades');
@@ -2539,6 +2708,24 @@ function AttendanceView() {
   const [firstTime, setFirstTime] = useState(true);
   const [control, setControl] = useState(true);
   const [patient, setPatient] = useState('');
+
+  const filterSyncLabel = month && month !== 'Todos los Meses' ? `${month} ${year}` : `${year}`;
+
+  const handleSyncData = async () => {
+    setSyncing(true);
+    try {
+      const qYear = encodeURIComponent(year || '2026');
+      const qMonth = encodeURIComponent(month || 'Todos los Meses');
+      const res = await fetch(`/api/sync/asistencia?year=${qYear}&month=${qMonth}`, { method: 'POST' });
+      if (res.ok) {
+        setLastSync(`${filterSyncLabel} a las ${new Date().toLocaleTimeString()}`);
+      }
+    } catch (err) {
+      console.error('Error sincronizando asistencia:', err);
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   useEffect(() => {
     fetch('/data/diagnostics.json')
@@ -2551,12 +2738,12 @@ function AttendanceView() {
     const list = diagData.diagnosticsList?.length ? diagData.diagnosticsList : initialDiagnosticsList;
     return [
       'Todos los Diagnósticos',
-      ...list.map((d) => ({
+      ...sortOptionsAlphabetically(list.map((d) => ({
         value: d.name,
         name: d.name,
         count: d.count,
         label: `${d.name} (${fmt(d.count)})`,
-      }))
+      })))
     ];
   }, [diagData]);
 
@@ -2589,7 +2776,7 @@ function AttendanceView() {
     return ['Todos los Meses', ...months];
   }, [year]);
 
-  // Compute specialty options sorted de mayor a menor with appointment counts
+  // Compute specialty options in alphabetical order with appointment counts
   const specialtyOptions = useMemo(() => {
     const counts = {};
     const mIdx = month !== 'Todos los Meses' ? MONTH_NAMES.indexOf(month) + 1 : null;
@@ -2607,19 +2794,19 @@ function AttendanceView() {
       }
     });
 
-    const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1]);
-    const totalAll = sorted.reduce((acc, curr) => acc + curr[1], 0);
+    const entries = Object.entries(counts);
+    const totalAll = entries.reduce((acc, curr) => acc + curr[1], 0);
 
     return [
       { value: 'Todas las Especialidades', label: `Todas las Especialidades (${fmt(totalAll)})` },
-      ...sorted.map(([spec, count]) => ({
+      ...sortOptionsAlphabetically(entries.map(([spec, count]) => ({
         value: spec,
         label: `${spec} (${fmt(count)})`,
-      }))
+      })))
     ];
   }, [year, month]);
 
-  // Compute specialist options sorted de mayor a menor with appointment counts
+  // Compute specialist options in alphabetical order with appointment counts
   const specialistOptions = useMemo(() => {
     const counts = {};
     const mIdx = month !== 'Todos los Meses' ? MONTH_NAMES.indexOf(month) + 1 : null;
@@ -2656,18 +2843,15 @@ function AttendanceView() {
       }
     });
 
-    const sorted = Object.entries(counts).sort((a, b) => {
-      if (b[1] !== a[1]) return b[1] - a[1];
-      return a[0].localeCompare(b[0]);
-    });
-    const totalAll = sorted.reduce((acc, curr) => acc + curr[1], 0);
+    const entries = Object.entries(counts);
+    const totalAll = entries.reduce((acc, curr) => acc + curr[1], 0);
 
     return [
       { value: 'Todos los Especialistas', label: `Todos los Especialistas (${fmt(totalAll)})` },
-      ...sorted.map(([doc, count]) => ({
+      ...sortOptionsAlphabetically(entries.map(([doc, count]) => ({
         value: doc,
         label: `${doc} (${fmt(count)})`,
-      }))
+      })))
     ];
   }, [dbData, year, month, specialty]);
 
@@ -2929,10 +3113,10 @@ function AttendanceView() {
             }}
             onClick={handleSyncData}
             disabled={syncing}
-            title="Actualizar datos de asistencia directamente desde la base de datos"
+            title={`Actualizar datos de asistencia para ${filterSyncLabel} directamente desde la base de datos`}
           >
             <Icon name={syncing ? 'refresh-cw' : 'database'} size={15} className={syncing ? 'spin-icon' : ''} />
-            {syncing ? 'Actualizando...' : 'Actualizar Datos'}
+            {syncing ? `Actualizando Asistencia (${filterSyncLabel})...` : `Actualizar Asistencia (${filterSyncLabel})`}
           </button>
           <CIEDropdownFilter
             value={selectedDiagnosis}
@@ -2941,7 +3125,7 @@ function AttendanceView() {
           />
           {lastSync && (
             <span style={{ color: '#0d9488', fontWeight: 600, fontSize: 11, marginLeft: 4 }}>
-              ✓ Actualizado {lastSync}
+              ✓ Asistencia actualizada ({lastSync})
             </span>
           )}
         </div>
@@ -3268,15 +3452,19 @@ function ProcedimientosView() {
   const [rowsPerPage, setRowsPerPage] = useState(15);
   const [selectedItemModal, setSelectedItemModal] = useState(null);
 
+  const filterSyncLabel = month && month !== 'Todos los Meses' ? `${month} ${year}` : `${year}`;
+
   const handleSyncFromSQL = async () => {
     setSyncing(true);
     try {
-      const res = await fetch('/api/sync/procedimientos', { method: 'POST' });
+      const qYear = encodeURIComponent(year || '2026');
+      const qMonth = encodeURIComponent(month || 'Todos los Meses');
+      const res = await fetch(`/api/sync/procedimientos?year=${qYear}&month=${qMonth}`, { method: 'POST' });
       if (res.ok) {
         const fresh = await res.json();
         if (fresh && fresh.tableData) {
           setDbData(fresh);
-          setLastSync(new Date().toLocaleTimeString());
+          setLastSync(`${filterSyncLabel} a las ${new Date().toLocaleTimeString()}`);
         }
       } else {
         alert('Hubo un error al ejecutar Quirofanos-V3-juan.sql en el servidor.');
@@ -3302,8 +3490,7 @@ function ProcedimientosView() {
   const yearOptions = useMemo(() => (dbData.years || [2026]).map(String), [dbData]);
   const monthOptions = useMemo(() => ['Todos los Meses', ...MONTH_NAMES], []);
 
-  // Procedure options sorted by volume
-  // Procedure options sorted by volume, keeping all known procedures in filter
+  // Keep all known procedures in the filter and show them alphabetically.
   const procedureOptions = useMemo(() => {
     const counts = {};
     (dbData.topProcedures || []).forEach((p) => {
@@ -3318,19 +3505,19 @@ function ProcedimientosView() {
       const name = r.procedimiento;
       counts[name] = (counts[name] || 0) + (r.totalProcedimientos || 0);
     });
-    const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-    const totalAll = sorted.reduce((acc, curr) => acc + curr[1], 0);
+    const entries = Object.entries(counts);
+    const totalAll = entries.reduce((acc, curr) => acc + curr[1], 0);
     return [
       { value: 'Todos los Procedimientos', label: `Todos los Procedimientos (${fmt(totalAll)})` },
-      ...sorted.map(([procName, count]) => ({
+      ...sortOptionsAlphabetically(entries.map(([procName, count]) => ({
         value: procName,
         label: `${procName.length > 55 ? procName.slice(0, 52) + '...' : procName} (${fmt(count)})`,
         count,
-      }))
+      })))
     ];
   }, [dbData, year, month, specialist, specialty]);
 
-  // Specialty options sorted by volume, keeping all known specialties in filter
+  // Keep all known specialties in the filter and show them alphabetically.
   const specialtyOptions = useMemo(() => {
     const counts = {};
     (dbData.specialties || []).forEach((spec) => {
@@ -3342,19 +3529,19 @@ function ProcedimientosView() {
       if (month !== 'Todos los Meses' && r.mes !== month) return;
       counts[r.especialidad] = (counts[r.especialidad] || 0) + (r.totalProcedimientos || 0);
     });
-    const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-    const totalAll = sorted.reduce((acc, curr) => acc + curr[1], 0);
+    const entries = Object.entries(counts);
+    const totalAll = entries.reduce((acc, curr) => acc + curr[1], 0);
     return [
       { value: 'Todas las Especialidades', label: `Todas las Especialidades (${fmt(totalAll)})` },
-      ...sorted.map(([spec, count]) => ({
+      ...sortOptionsAlphabetically(entries.map(([spec, count]) => ({
         value: spec,
         label: `${spec} (${fmt(count)})`,
         count,
-      }))
+      })))
     ];
   }, [dbData, year, month]);
 
-  // Specialist options sorted by volume, keeping all known specialists in filter
+  // Keep all known specialists in the filter and show them alphabetically.
   const specialistOptions = useMemo(() => {
     const counts = {};
     (dbData.specialists || []).forEach((doc) => {
@@ -3367,15 +3554,15 @@ function ProcedimientosView() {
       if (specialty !== 'Todas las Especialidades' && r.especialidad !== specialty) return;
       counts[r.especialista] = (counts[r.especialista] || 0) + (r.totalProcedimientos || 0);
     });
-    const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-    const totalAll = sorted.reduce((acc, curr) => acc + curr[1], 0);
+    const entries = Object.entries(counts);
+    const totalAll = entries.reduce((acc, curr) => acc + curr[1], 0);
     return [
       { value: 'Todos los Especialistas', label: `Todos los Especialistas (${fmt(totalAll)})` },
-      ...sorted.map(([doc, count]) => ({
+      ...sortOptionsAlphabetically(entries.map(([doc, count]) => ({
         value: doc,
         label: `${doc} (${fmt(count)})`,
         count,
-      }))
+      })))
     ];
   }, [dbData, year, month, specialty]);
 
@@ -3650,15 +3837,15 @@ function ProcedimientosView() {
             }}
             onClick={handleSyncFromSQL}
             disabled={syncing}
-            title="Ejecutar Quirofanos-V3-juan.sql directamente contra PostgreSQL para actualizar los datos en vivo"
+            title={`Ejecutar Quirofanos-V3-juan.sql para ${filterSyncLabel} directamente contra PostgreSQL`}
           >
             <Icon name={syncing ? 'refresh-cw' : 'database'} size={15} className={syncing ? 'spin-icon' : ''} />
-            {syncing ? 'Actualizando...' : 'Actualizar Datos'}
+            {syncing ? `Actualizando Procedimientos (${filterSyncLabel})...` : `Actualizar Procedimientos (${filterSyncLabel})`}
           </button>
           <button className="reset-button" onClick={reset}>Restablecer</button>
           {lastSync && (
             <span style={{ color: '#0284c7', fontWeight: 600, fontSize: 11, marginLeft: 4 }}>
-              ✓ Actualizado {lastSync}
+              ✓ Procedimientos actualizado ({lastSync})
             </span>
           )}
         </div>
@@ -4016,8 +4203,8 @@ function ProcedimientosView() {
 
 function Dashboard({ activePage, setActivePage }) {
   const [liveDataOverrides, setLiveDataOverrides] = useState({});
-  const [syncing, setSyncing] = useState(false);
-  const [lastSync, setLastSync] = useState(null);
+  const [syncingByTab, setSyncingByTab] = useState({});
+  const [lastSyncByTab, setLastSyncByTab] = useState({});
 
   const dbData = useMemo(() => {
     if (liveDataOverrides[activePage]) return liveDataOverrides[activePage];
@@ -4025,26 +4212,6 @@ function Dashboard({ activePage, setActivePage }) {
     if (activePage === 'cisen') return cisenData;
     return centralEspecialistasData;
   }, [activePage, liveDataOverrides]);
-
-  const handleSyncData = async () => {
-    setSyncing(true);
-    try {
-      const res = await fetch(`/api/sync/${activePage}`, { method: 'POST' });
-      if (res.ok) {
-        const fresh = await res.json();
-        if (fresh && (fresh.dataByYearMonth || fresh.tableData)) {
-          setLiveDataOverrides((prev) => ({ ...prev, [activePage]: fresh }));
-          setLastSync(new Date().toLocaleTimeString());
-        }
-      } else {
-        alert('Hubo un error al actualizar los datos en el servidor.');
-      }
-    } catch (err) {
-      console.error('Error sincronizando datos:', err);
-    } finally {
-      setSyncing(false);
-    }
-  };
 
   const [year, setYear] = useState('2026');
   const [month, setMonth] = useState('Todos los Meses');
@@ -4058,6 +4225,37 @@ function Dashboard({ activePage, setActivePage }) {
   const [selectedOrdersGroup, setSelectedOrdersGroup] = useState(null);
   const [filtersApplied, setFiltersApplied] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+
+  const filterSyncLabel = month && month !== 'Todos los Meses' ? `${month} ${year}` : `${year}`;
+
+  const isCurrentTabSyncing = Boolean(syncingByTab[activePage]);
+  const currentTabLastSync = lastSyncByTab[activePage];
+
+  const handleSyncData = async (targetTab = activePage) => {
+    setSyncingByTab((prev) => ({ ...prev, [targetTab]: true }));
+    try {
+      const qYear = encodeURIComponent(year || '2026');
+      const qMonth = encodeURIComponent(month || 'Todos los Meses');
+      const res = await fetch(`/api/sync/${targetTab}?year=${qYear}&month=${qMonth}`, { method: 'POST' });
+      if (res.ok) {
+        const fresh = await res.json();
+        if (fresh && (fresh.dataByYearMonth || fresh.tableData)) {
+          setLiveDataOverrides((prev) => ({ ...prev, [targetTab]: fresh }));
+          setLastSyncByTab((prev) => ({ ...prev, [targetTab]: `${filterSyncLabel} a las ${new Date().toLocaleTimeString()}` }));
+        } else if (fresh && fresh.success) {
+          setLastSyncByTab((prev) => ({ ...prev, [targetTab]: `${filterSyncLabel} a las ${new Date().toLocaleTimeString()}` }));
+        }
+      } else {
+        const errJson = await res.json().catch(() => ({}));
+        alert(errJson.error || 'Hubo un error al actualizar los datos en el servidor.');
+      }
+    } catch (err) {
+      console.error('Error sincronizando datos:', err);
+      alert('Error de conexión con el servidor de sincronización.');
+    } finally {
+      setSyncingByTab((prev) => ({ ...prev, [targetTab]: false }));
+    }
+  };
 
   useEffect(() => {
     reset();
@@ -4076,12 +4274,12 @@ function Dashboard({ activePage, setActivePage }) {
       : (diagData.diagnosticsList?.length ? diagData.diagnosticsList : initialDiagnosticsList);
     return [
       'Todos los Diagnósticos',
-      ...list.map((d) => ({
+      ...sortOptionsAlphabetically(list.map((d) => ({
         value: d.name,
         name: d.name,
         count: d.count,
         label: `${d.name} (${fmt(d.count)})`,
-      }))
+      })))
     ];
   }, [dbData, diagData]);
 
@@ -4089,13 +4287,13 @@ function Dashboard({ activePage, setActivePage }) {
     const list = dbData.proceduresList || [];
     return [
       'Todos los Procedimientos',
-      ...list.map((p) => ({
+      ...sortOptionsAlphabetically(list.map((p) => ({
         value: p.name,
         name: p.name,
         code: p.code,
         count: p.count,
         label: `${p.name} (${fmt(p.count)})`,
-      }))
+      })))
     ];
   }, [dbData]);
 
@@ -4204,13 +4402,19 @@ function Dashboard({ activePage, setActivePage }) {
     const allowed = MONTH_NAMES.slice(0, maxMonthIdx + 1);
 
     const monthsWithData = allowed.filter((m) => ym[m] && (ym[m].totalHonorarios > 0 || (ym[m].orders && Object.values(ym[m].orders).some(v => v > 0))));
+    if (Number(year) === curYear) {
+      const currentMonth = MONTH_NAMES[curMonthIdx];
+      if (currentMonth && !monthsWithData.includes(currentMonth)) {
+        monthsWithData.push(currentMonth);
+      }
+    }
     if (monthsWithData.length > 0 && monthsWithData.length <= allowed.length) {
       return ['Todos los Meses', ...monthsWithData];
     }
     return ['Todos los Meses', ...allowed];
   }, [dbData, year]);
 
-  // Compute specialty options sorted de mayor a menor with appointment counts
+  // Compute specialty options in alphabetical order with appointment counts
   const specialtyOptions = useMemo(() => {
     const counts = {};
     const mIdx = month !== 'Todos los Meses' ? MONTH_NAMES.indexOf(month) + 1 : null;
@@ -4228,20 +4432,20 @@ function Dashboard({ activePage, setActivePage }) {
       }
     });
 
-    const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1]);
-    const totalAll = sorted.reduce((acc, curr) => acc + curr[1], 0);
+    const entries = Object.entries(counts);
+    const totalAll = entries.reduce((acc, curr) => acc + curr[1], 0);
 
     return [
       { value: 'Todas las Especialidades', label: `Todas las Especialidades (${fmt(totalAll)})` },
-      ...sorted.map(([spec, count]) => ({
+      ...sortOptionsAlphabetically(entries.map(([spec, count]) => ({
         value: spec,
         label: `${spec} (${fmt(count)})`,
         count,
-      }))
+      })))
     ];
   }, [dbData, year, month]);
 
-  // Compute specialist options sorted de mayor a menor with appointment counts
+  // Compute specialist options in alphabetical order with appointment counts
   const specialistOptions = useMemo(() => {
     const counts = {};
     const mIdx = month !== 'Todos los Meses' ? MONTH_NAMES.indexOf(month) + 1 : null;
@@ -4278,19 +4482,16 @@ function Dashboard({ activePage, setActivePage }) {
       }
     });
 
-    const sorted = Object.entries(counts).sort((a, b) => {
-      if (b[1] !== a[1]) return b[1] - a[1];
-      return a[0].localeCompare(b[0]);
-    });
-    const totalAll = sorted.reduce((acc, curr) => acc + curr[1], 0);
+    const entries = Object.entries(counts);
+    const totalAll = entries.reduce((acc, curr) => acc + curr[1], 0);
 
     return [
       { value: 'Todos los Especialistas', label: `Todos los Especialistas (${fmt(totalAll)})` },
-      ...sorted.map(([doc, count]) => ({
+      ...sortOptionsAlphabetically(entries.map(([doc, count]) => ({
         value: doc,
         label: `${doc} (${fmt(count)})`,
         count,
-      }))
+      })))
     ];
   }, [dbData, year, month, specialty]);
 
@@ -4303,7 +4504,7 @@ function Dashboard({ activePage, setActivePage }) {
       'Ecografías',
       'Imágenes Diagnósticas'
     ];
-    return ['Grupo de Ordenamiento', ...groups];
+    return ['Grupo de Ordenamiento', ...sortOptionsAlphabetically(groups)];
   }, [dbData]);
 
   const monthIndex = MONTH_NAMES.indexOf(month) + 1;
@@ -4672,7 +4873,7 @@ function Dashboard({ activePage, setActivePage }) {
                   type="button"
                   className="apply-button"
                   style={{
-                    background: syncing
+                    background: isCurrentTabSyncing
                       ? '#64748b'
                       : activePage === 'cisen'
                         ? 'linear-gradient(135deg, #4338ca, #3730a3)'
@@ -4683,12 +4884,12 @@ function Dashboard({ activePage, setActivePage }) {
                     alignItems: 'center',
                     gap: 6
                   }}
-                  onClick={handleSyncData}
-                  disabled={syncing}
-                  title={`Actualizar datos de ${currentPageInfo.name} directamente desde la base de datos`}
+                  onClick={() => handleSyncData(activePage)}
+                  disabled={isCurrentTabSyncing}
+                  title={`Actualizar datos de ${currentPageInfo.name} para ${filterSyncLabel} directamente desde la base de datos`}
                 >
-                  <Icon name={syncing ? 'refresh-cw' : 'database'} size={15} className={syncing ? 'spin-icon' : ''} />
-                  {syncing ? 'Actualizando...' : 'Actualizar Datos'}
+                  <Icon name={isCurrentTabSyncing ? 'refresh-cw' : 'database'} size={15} className={isCurrentTabSyncing ? 'spin-icon' : ''} />
+                  {isCurrentTabSyncing ? `Actualizando ${currentPageInfo.name} (${filterSyncLabel})...` : `Actualizar ${currentPageInfo.name} (${filterSyncLabel})`}
                 </button>
                 <button className="apply-button" onClick={() => setFiltersApplied(true)}>{filterSummary}</button>
                 <button className="reset-button" onClick={reset}>Restablecer</button>
@@ -4697,9 +4898,9 @@ function Dashboard({ activePage, setActivePage }) {
                   onChange={setSelectedDiagnosis}
                   options={diagnosisOptions}
                 />
-                {lastSync && (
+                {currentTabLastSync && (
                   <span style={{ color: '#0d9488', fontWeight: 600, fontSize: 11, marginLeft: 4 }}>
-                    ✓ Actualizado {lastSync}
+                    ✓ {currentPageInfo.name} actualizado ({currentTabLastSync})
                   </span>
                 )}
               </div>

@@ -1,7 +1,7 @@
 @echo off
 setlocal enabledelayedexpansion
 
-cd /d "g:\BACKUP\juan manuel\odontologia"
+cd /d "%~dp0\.."
 echo ======================================================== >> scripts\daily_sync.log
 echo [ %DATE% %TIME% ] Iniciando sincronizacion automatica de datos >> scripts\daily_sync.log
 echo ======================================================== >> scripts\daily_sync.log

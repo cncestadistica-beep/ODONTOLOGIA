@@ -38,6 +38,32 @@ async function processAll() {
   console.log('   PROCESAMIENTO DE CSV: CIS EMCALI, ODONTOLOGIA Y ESPECIALISTAS        ');
   console.log('========================================================================');
 
+  const args = process.argv.slice(2);
+  let targetYear = '2026';
+  let targetMonth = 'Todos los Meses';
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--year' && args[i + 1]) targetYear = args[i + 1];
+    if (args[i] === '--month' && args[i + 1]) targetMonth = args[i + 1];
+  }
+
+  let filterMonthNum = null;
+  let filterMonthName = 'Todos los Meses';
+  const mClean = targetMonth.trim();
+  const mCap = mClean.charAt(0).toUpperCase() + mClean.slice(1).toLowerCase();
+  if (MONTH_NAMES.includes(mCap)) {
+    filterMonthName = mCap;
+    filterMonthNum = MONTH_NAMES.indexOf(mCap) + 1;
+  } else if (/^\d+$/.test(mClean) && parseInt(mClean, 10) >= 1 && parseInt(mClean, 10) <= 12) {
+    filterMonthNum = parseInt(mClean, 10);
+    filterMonthName = MONTH_NAMES[filterMonthNum - 1];
+  }
+
+  if (filterMonthNum !== null) {
+    console.log(`[FILTRO ACTIVO] Procesando únicamente el mes: ${filterMonthName} ${targetYear}`);
+  } else {
+    console.log(`[FILTRO ACTIVO] Procesando todo el año ${targetYear}`);
+  }
+
   const consultasFile = 'consultas_ambulatorio.csv';
   const ordenamientosFile = 'ordenamientos_ambulatorio.csv';
 
@@ -606,15 +632,65 @@ async function processAll() {
     };
   }
 
-  const cisenData = buildDashboardData(cisenConsultas, cisenOrders, [
+  function mergeDashboardData(existingFilePath, newData, monthNum, monthName) {
+    let existing = {};
+    if (fs.existsSync(existingFilePath)) {
+      try {
+        existing = JSON.parse(fs.readFileSync(existingFilePath, 'utf8'));
+      } catch (e) {
+        existing = {};
+      }
+    }
+
+    if (!monthNum || monthName === 'Todos los Meses') {
+      return newData;
+    }
+
+    // Merge para UN SOLO MES específico
+    if (!existing.dataByYearMonth) existing.dataByYearMonth = { '2026': {} };
+    if (!existing.dataByYearMonth['2026']) existing.dataByYearMonth['2026'] = {};
+    existing.dataByYearMonth['2026'][monthName] = newData.dataByYearMonth['2026'][monthName];
+
+    // Limpiar filas de la tabla de ese mes anterior
+    const oldTable = (existing.tableData || []).filter(
+      r => !(String(r.anio) === '2026' && r.mes === monthName)
+    );
+    existing.tableData = [...oldTable, ...(newData.tableData || [])];
+
+    // Actualizar bySpecialty, bySpecialist, ordersBySpecialty, ordersBySpecialist
+    const prefix = `2026_${monthNum}_`;
+    ['bySpecialty', 'bySpecialist', 'ordersBySpecialty', 'ordersBySpecialist'].forEach(field => {
+      if (!existing[field]) existing[field] = {};
+      Object.keys(existing[field]).forEach(k => {
+        if (k.startsWith(prefix)) delete existing[field][k];
+      });
+      Object.assign(existing[field], newData[field] || {});
+    });
+
+    // Merge de especialistas y especialidades
+    const specMap = new Map();
+    (existing.specialists || []).forEach(s => specMap.set(s.name, s));
+    (newData.specialists || []).forEach(s => specMap.set(s.name, s));
+    existing.specialists = Array.from(specMap.values()).sort((a, b) => a.name.localeCompare(b.name));
+
+    const specSet = new Set([...(existing.specialties || []), ...(newData.specialties || [])]);
+    existing.specialties = Array.from(specSet).sort();
+
+    return existing;
+  }
+
+  const rawCisenData = buildDashboardData(cisenConsultas, cisenOrders, [
     'Medicamentos', 'Laboratorio Clínico', 'Honorarios Médicos',
     'Procedimientos Quirúrgicos', 'Ecografías', 'Imágenes Diagnósticas'
   ]);
 
-  const odontoData = buildDashboardData(odontoConsultas, odontoOrders, [
+  const rawOdontoData = buildDashboardData(odontoConsultas, odontoOrders, [
     'Medicamentos', 'Laboratorio Clínico', 'Honorarios Médicos',
     'Procedimientos Quirúrgicos', 'Ecografías', 'Imágenes Diagnósticas'
   ]);
+
+  const cisenData = mergeDashboardData('src/data/cisenData.json', rawCisenData, filterMonthNum, filterMonthName);
+  const odontoData = mergeDashboardData('src/data/odontologiaData.json', rawOdontoData, filterMonthNum, filterMonthName);
 
   fs.writeFileSync('src/data/cisenData.json', JSON.stringify(cisenData, null, 2));
   fs.writeFileSync('src/data/odontologiaData.json', JSON.stringify(odontoData, null, 2));
@@ -641,20 +717,56 @@ async function processAll() {
   }
 
   // Write CIS EMCALI monthly detail JSON files (modular chunking by month for maximum performance)
-  MONTH_NAMES.slice(0, currentMaxMonthNum).forEach(m => {
+  const distCisenDir = path.join(process.cwd(), 'dist', 'data', 'citas_cisen');
+  const distOdontoDir = path.join(process.cwd(), 'dist', 'data', 'citas_odonto');
+  if (fs.existsSync(distCisenDir)) {
+    for (let i = currentMaxMonthNum; i < 12; i++) {
+      try { fs.unlinkSync(path.join(distCisenDir, `2026_${MONTH_NAMES[i]}.json`)); } catch (e) {}
+    }
+  }
+  if (fs.existsSync(distOdontoDir)) {
+    for (let i = currentMaxMonthNum; i < 12; i++) {
+      try { fs.unlinkSync(path.join(distOdontoDir, `2026_${MONTH_NAMES[i]}.json`)); } catch (e) {}
+    }
+  }
+
+  const monthsToWrite = filterMonthNum !== null ? [filterMonthName] : MONTH_NAMES.slice(0, currentMaxMonthNum);
+
+  monthsToWrite.forEach(m => {
     const fPath = path.join(cisenCitasDir, `2026_${m}.json`);
-    fs.writeFileSync(fPath, JSON.stringify(cisenByMonthAndDoc[m] || {}));
+    const jsonStr = JSON.stringify(cisenByMonthAndDoc[m] || {});
+    fs.writeFileSync(fPath, jsonStr);
+    if (fs.existsSync(distCisenDir)) {
+      fs.writeFileSync(path.join(distCisenDir, `2026_${m}.json`), jsonStr);
+    }
   });
-  console.log('      ✓ public/data/citas_cisen/2026_*.json sincronizados.');
+  console.log(`      ✓ public/data/citas_cisen/2026_*.json (${monthsToWrite.join(', ')}) sincronizados.`);
 
   // Write Odontología monthly detail JSON files
-  MONTH_NAMES.slice(0, currentMaxMonthNum).forEach(m => {
+  monthsToWrite.forEach(m => {
     const fPath = path.join(odontoCitasDir, `2026_${m}.json`);
-    fs.writeFileSync(fPath, JSON.stringify(odontoByMonthAndDoc[m] || {}));
+    const jsonStr = JSON.stringify(odontoByMonthAndDoc[m] || {});
+    fs.writeFileSync(fPath, jsonStr);
+    if (fs.existsSync(distOdontoDir)) {
+      fs.writeFileSync(path.join(distOdontoDir, `2026_${m}.json`), jsonStr);
+    }
   });
   try {
     const odontoMasterPath = path.join(publicDataDir, 'citas_odonto_2026.json');
     fs.writeFileSync(odontoMasterPath, JSON.stringify(odontoByMonthAndDoc));
+    const distMasterPath = path.join(process.cwd(), 'dist', 'data', 'citas_odonto_2026.json');
+    if (fs.existsSync(path.dirname(distMasterPath))) {
+      fs.writeFileSync(distMasterPath, JSON.stringify(odontoByMonthAndDoc));
+    }
+  } catch (e) {}
+  console.log(`      ✓ public/data/citas_odonto/2026_*.json (${monthsToWrite.join(', ')}) sincronizados.`);
+  try {
+    const odontoMasterPath = path.join(publicDataDir, 'citas_odonto_2026.json');
+    fs.writeFileSync(odontoMasterPath, JSON.stringify(odontoByMonthAndDoc));
+    const distMasterPath = path.join(process.cwd(), 'dist', 'data', 'citas_odonto_2026.json');
+    if (fs.existsSync(path.dirname(distMasterPath))) {
+      fs.writeFileSync(distMasterPath, JSON.stringify(odontoByMonthAndDoc));
+    }
   } catch (e) {}
   console.log('      ✓ public/data/citas_odonto/2026_*.json sincronizados.');
 
